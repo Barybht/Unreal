@@ -349,10 +349,11 @@ internal class MediaCodecVideoDecoder(private val context: Context, private val 
             currentCoroutineContext().ensureActive()
 
             if (!inputDone) {
-                inputDone = feedInputBuffer(extractor, codec, inputStopThresholdUs)
+                inputDone = drainAvailableInputs(extractor, codec, inputStopThresholdUs)
             }
 
-            val outIndex = codec.dequeueOutputBuffer(bufferInfo, DEQUEUE_TIMEOUT_US)
+            val outTimeoutUs = if (inputDone) DEQUEUE_TIMEOUT_US else ACTIVE_OUTPUT_TIMEOUT_US
+            val outIndex = codec.dequeueOutputBuffer(bufferInfo, outTimeoutUs)
             when {
                 outIndex == MediaCodec.INFO_TRY_AGAIN_LATER -> Unit
 
@@ -417,9 +418,32 @@ internal class MediaCodecVideoDecoder(private val context: Context, private val 
         return onRenderFrame(codec, outIndex, frameIdx, ptsUs)
     }
 
-    private fun feedInputBuffer(extractor: MediaExtractor, codec: MediaCodec, inputStopThresholdUs: Long): Boolean {
-        val inIndex = codec.dequeueInputBuffer(DEQUEUE_TIMEOUT_US)
-        if (inIndex < 0) return false
+    private fun drainAvailableInputs(
+        extractor: MediaExtractor,
+        codec: MediaCodec,
+        inputStopThresholdUs: Long,
+    ): Boolean {
+        var fedCount = 0
+        var reachedEnd = false
+        var keepFeeding = true
+        while (keepFeeding && !reachedEnd && fedCount < MAX_INPUT_BURST_PER_CYCLE) {
+            val inIndex = codec.dequeueInputBuffer(0L)
+            if (inIndex < 0) {
+                keepFeeding = false
+            } else {
+                reachedEnd = queueNextSample(extractor, codec, inIndex, inputStopThresholdUs)
+                fedCount++
+            }
+        }
+        return reachedEnd
+    }
+
+    private fun queueNextSample(
+        extractor: MediaExtractor,
+        codec: MediaCodec,
+        inIndex: Int,
+        inputStopThresholdUs: Long,
+    ): Boolean {
         val inputBuffer = codec.getInputBuffer(inIndex) ?: return false
         val sampleSize = extractor.readSampleData(inputBuffer, 0)
         val sampleTimeUs = extractor.sampleTime
@@ -494,7 +518,9 @@ internal class MediaCodecVideoDecoder(private val context: Context, private val 
         const val TAG = "MediaCodecVideoDecoder"
         const val VIDEO_MIME_PREFIX = "video/"
         const val DEQUEUE_TIMEOUT_US = 10_000L
-        const val BFRAME_TAIL_MARGIN_US = 500_000L
+        const val ACTIVE_OUTPUT_TIMEOUT_US = 2_000L
+        const val MAX_INPUT_BURST_PER_CYCLE = 16
+        const val BFRAME_TAIL_MARGIN_US = 1_500_000L
         const val DEFAULT_PRESCAN_CAPACITY = 4_096
         const val MAX_PRESCAN_SAMPLES = 500_000
         const val NANOS_PER_MS = 1_000_000.0

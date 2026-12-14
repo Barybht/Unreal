@@ -31,6 +31,15 @@ object PerfLogStore {
         "video/avc",
         "video/x-vnd.on2.vp9",
     )
+    private val SUMMARY_MARKERS = listOf(
+        " START ",
+        " SUMMARY ",
+        " MEDIACODEC_OPEN ",
+        " MEDIACODEC_SUMMARY ",
+        " MEDIACODEC_FALLBACK ",
+        " RETRIEVER_SUMMARY ",
+        " MEDIASTORE_SUMMARY ",
+    )
 
     private val lock = Any()
     private val lines = ArrayDeque<String>(MAX_LINES)
@@ -82,12 +91,7 @@ object PerfLogStore {
 
     fun buildExportText(context: Context): String {
         val snapshot = synchronized(lock) { lines.toList() }
-        val summaryLines = snapshot.filter { line ->
-            line.contains(" START ") ||
-                line.contains(" SUMMARY ") ||
-                line.contains(" RETRIEVER_SUMMARY ") ||
-                line.contains(" MEDIASTORE_SUMMARY ")
-        }
+        val summaryLines = snapshot.filter { line -> isSummaryLine(line) }
         val activityManager = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
         val memClassMb = activityManager?.memoryClass ?: -1
         val lowRam = activityManager?.isLowRamDevice ?: false
@@ -119,6 +123,8 @@ object PerfLogStore {
             }
         }
     }
+
+    private fun isSummaryLine(line: String): Boolean = SUMMARY_MARKERS.any { marker -> line.contains(marker) }
 
     private fun StringBuilder.appendVideoDecoders() {
         val decoders = runCatching {

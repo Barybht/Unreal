@@ -14,6 +14,7 @@ import android.opengl.GLES20
 import android.os.Handler
 import android.os.HandlerThread
 import android.view.Surface
+import androidx.core.graphics.createBitmap
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -128,9 +129,7 @@ internal class EglFrameRenderer(val outputWidth: Int, val outputHeight: Int, rot
      * rotated & scaled into the offscreen pbuffer, and reads pixels into a software `ARGB_8888` [Bitmap].
      */
     fun awaitAndReadBitmap(
-        bitmapSupplier: (width: Int, height: Int) -> Bitmap = { w, h ->
-            Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        },
+        bitmapSupplier: (width: Int, height: Int) -> Bitmap = { w, h -> createBitmap(w, h) },
     ): Bitmap {
         val st = surfaceTexture ?: throw IOException("SurfaceTexture already released")
         awaitNewImage()

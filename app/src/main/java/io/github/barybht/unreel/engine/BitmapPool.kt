@@ -3,6 +3,7 @@
 package io.github.barybht.unreel.engine
 
 import android.graphics.Bitmap
+import androidx.core.graphics.createBitmap
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -64,7 +65,7 @@ internal object BitmapPoolFactory {
         maxSize = maxSize,
         allocator = {
             try {
-                Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                createBitmap(width, height)
             } catch (e: OutOfMemoryError) {
                 throw OutOfMemoryExtractionException(e)
             }
