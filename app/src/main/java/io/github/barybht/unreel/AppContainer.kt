@@ -12,9 +12,11 @@ import io.github.barybht.unreel.core.Logger
 import io.github.barybht.unreel.core.SharedPrefsCrashRecorder
 import io.github.barybht.unreel.core.SystemClock
 import io.github.barybht.unreel.encoding.EncoderRegistry
+import io.github.barybht.unreel.engine.AdaptiveFrameSource
 import io.github.barybht.unreel.engine.AndroidVideoMetadataReader
 import io.github.barybht.unreel.engine.ExtractionPipeline
 import io.github.barybht.unreel.engine.FrameSourceFactory
+import io.github.barybht.unreel.engine.MediaCodecFrameSource
 import io.github.barybht.unreel.engine.RetrieverFrameSource
 import io.github.barybht.unreel.engine.VideoMetadataReader
 import io.github.barybht.unreel.settings.Prefs
@@ -49,7 +51,11 @@ class AppContainer(appContext: Context) {
         AndroidVideoMetadataReader(context, dispatchers, logger)
 
     val frameSourceFactory: FrameSourceFactory = FrameSourceFactory { uriString ->
-        RetrieverFrameSource(context, uriString, dispatchers, logger)
+        AdaptiveFrameSource(
+            sequentialFactory = { MediaCodecFrameSource(context, uriString, logger) },
+            retrieverFactory = { RetrieverFrameSource(context, uriString, dispatchers, logger) },
+            logger = logger,
+        )
     }
 
     val extractionPipeline: ExtractionPipeline = ExtractionPipeline(

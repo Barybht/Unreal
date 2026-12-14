@@ -199,6 +199,10 @@ class ExtractionPipeline(
             outcome = "CANCELLED"
             thumbCache.clearBatch(batchId)
             throw e
+        } catch (e: ProtectedContentExtractionException) {
+            outcome = "DRM"
+            thumbCache.clearBatch(batchId)
+            Result.failure(ExtractionFailureException(ExtractError.ProtectedContent, e))
         } catch (e: OutOfMemoryExtractionException) {
             outcome = "OOM"
             thumbCache.clearBatch(batchId)
@@ -336,6 +340,10 @@ class ExtractionPipeline(
             outcome = "CANCELLED"
             activeSession?.abort()
             throw e
+        } catch (e: ProtectedContentExtractionException) {
+            outcome = "DRM"
+            activeSession?.abort()
+            Result.failure(ExtractionFailureException(ExtractError.ProtectedContent, e))
         } catch (e: OutOfMemoryExtractionException) {
             outcome = "OOM"
             activeSession?.abort()
