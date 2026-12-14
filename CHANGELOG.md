@@ -16,7 +16,7 @@ Notable changes to Unreel are listed here.
 - CI workflow with lint, detekt, Spotless, tests, and release APK size checks.
 
 ### Changed
-- Added sequential `MediaExtractor` + `MediaCodec` + offscreen OpenGL ES 2.0 frame extraction (`MediaCodecFrameSource`) with hardware-decoder preference, demux PTS pre-scan matching, cheap frame skipping, sparse-mode routing, and start-only fallback to `MediaMetadataRetriever`.
+- Added sequential `MediaExtractor` + `MediaCodec` + offscreen `highp` OpenGL ES 2.0 frame extraction (`MediaCodecFrameSource`) with hardware-decoder preference, demux PTS pre-scan matching, cheap frame skipping, `SurfaceTexture` padded-crop correction, sparse-mode routing, and start-only fallback to `MediaMetadataRetriever`.
 - Sized extraction workers, bounded channel capacity, and pooled `ARGB_8888` bitmaps dynamically by output frame dimensions and heap budget, with throttled progress updates and `O(1)` partial URI tracking.
-- Streamed gallery exports concurrently directly to `MediaStore` on `Dispatchers.IO` (up to 3 concurrent writers, 128 KB buffers, no temporary cache copy) and added zero-copy worker buffers for thumbnail and ZIP writes.
+- Decoupled CPU image encoding across all `Dispatchers.Default` workers (using reusable zero-copy buffers and immediate `Bitmap` recycling) from `MediaStoreSaver`'s 3-writer `Dispatchers.IO` semaphore, with cancel-checked `IS_PENDING` publishing, synchronous URI tracking, and no temporary cache copy.
 - Added pure-Kotlin lossless 24-bit RGB `FastPngWriter` (`Deflater.BEST_SPEED`, `Sub` filter, adaptive Huffman/default strategy, contiguous 128 KB IDAT packets, and per-worker buffer/compressor reuse) with `Bitmap.compress` fallback for alpha bitmaps.
