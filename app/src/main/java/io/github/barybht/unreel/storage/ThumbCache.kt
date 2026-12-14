@@ -136,11 +136,34 @@ class ThumbCache(private val context: Context, private val dispatchers: Dispatch
                     override val destinationDisplayName: String = sanitizedBaseName
 
                     override suspend fun writeFrame(filename: String, bytes: ByteArray): String =
-                        withContext(dispatchers.io) {
-                            val file = File(shareRoot, filename)
-                            file.writeBytes(bytes)
-                            registerFile(file)
+                        writeEncodedFrame(filename, bytes, bytes.size).savedUri.orEmpty()
+
+                    override suspend fun writeFrame(filename: String, bytes: ByteArray, length: Int): String =
+                        writeEncodedFrame(filename, bytes, length).savedUri.orEmpty()
+
+                    override suspend fun writeEncodedFrame(
+                        filename: String,
+                        bytes: ByteArray,
+                        length: Int,
+                        onUriPublished: (String) -> Unit,
+                    ): StreamWriteResult = withContext(dispatchers.io) {
+                        val file = File(shareRoot, filename)
+                        try {
+                            file.outputStream().use { out ->
+                                out.write(bytes, 0, length)
+                            }
+                        } catch (e: Exception) {
+                            file.delete()
+                            throw e
                         }
+                        val uriStr = registerFile(file)
+                        onUriPublished(uriStr)
+                        StreamWriteResult(
+                            encoded = true,
+                            savedUri = uriStr,
+                            bytesWritten = length.toLong(),
+                        )
+                    }
 
                     override suspend fun writeFrameStream(
                         filename: String,

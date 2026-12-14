@@ -235,7 +235,7 @@ class ExtractionPipeline(
         val total = targets.size
         val completed = AtomicInteger(0)
         val lastProgressMs = AtomicLong(0L)
-        val savedUris = mutableListOf<String>()
+        val savedUris = java.util.Collections.synchronizedList(mutableListOf<String>())
         val saverMutex = Mutex()
         val encoder = encoderRegistry.encoderFor(options.format)
         val maxWidth = options.targetMaxWidth(video)
@@ -308,7 +308,7 @@ class ExtractionPipeline(
             val finishStart = perf.nowNs()
             val finalUris = session.finish()
             finishSessionNs = perf.nowNs() - finishStart
-            val reportedUris = if (finalUris.isNotEmpty()) finalUris else savedUris
+            val reportedUris = if (finalUris.isNotEmpty()) finalUris else synchronized(savedUris) { savedUris.toList() }
             Result.success(
                 SaveBatchResult(
                     savedUris = reportedUris,
@@ -466,31 +466,23 @@ class ExtractionPipeline(
     }
 
     private suspend fun runExportWorker(channel: Channel<Frame>, ctx: ExportWorkerContext) {
-        val serializedBuffer = if (ctx.session.supportsConcurrentWrites) {
-            null
-        } else {
-            ReusableByteArrayOutputStream(
-                initialCapacity = DEFAULT_SERIALIZED_ENCODE_BUFFER_BYTES,
-                maxRetainedCapacity = MAX_RETAINED_EXPORT_BUFFER_BYTES,
-            )
-        }
+        val workerBuffer = ReusableByteArrayOutputStream(
+            initialCapacity = DEFAULT_SERIALIZED_ENCODE_BUFFER_BYTES,
+            maxRetainedCapacity = MAX_RETAINED_EXPORT_BUFFER_BYTES,
+        )
         ctx.encoder.newSession().use { encoderSession ->
             var recvMark = ctx.perf.nowNs()
             for (frame in channel) {
                 val recvWaitNs = ctx.perf.nowNs() - recvMark
                 currentCoroutineContext().ensureActive()
-                val writeOutcome = encodeAndWriteExportFrame(
+                val encoded = encodeAndWriteExportFrame(
                     frame = frame,
                     ctx = ctx,
                     encoderSession = encoderSession,
-                    serializedBuffer = serializedBuffer,
+                    workerBuffer = workerBuffer,
                     recvWaitNs = recvWaitNs,
                 )
-                if (writeOutcome.encoded) {
-                    writeOutcome.savedUri?.let { uri ->
-                        ctx.saverMutex.withLock { ctx.savedUris.add(uri) }
-                        ctx.onPartialUriSaved(uri)
-                    }
+                if (encoded) {
                     val done = ctx.completed.incrementAndGet()
                     emitProgressIfDue(
                         done = done,
@@ -550,9 +542,9 @@ class ExtractionPipeline(
         frame: Frame,
         ctx: ExportWorkerContext,
         encoderSession: io.github.barybht.unreel.encoding.EncoderSession,
-        serializedBuffer: ReusableByteArrayOutputStream?,
+        workerBuffer: ReusableByteArrayOutputStream,
         recvWaitNs: Long,
-    ): ExportFrameOutcome {
+    ): Boolean {
         val filename = FilenameBuilder.buildFrameFilename(
             sanitizedBase = ctx.sanitizedBase,
             frameNumberOneBased = frame.index + 1,
@@ -565,14 +557,16 @@ class ExtractionPipeline(
             session = ctx.session,
             saverMutex = ctx.saverMutex,
             ioDispatcher = dispatchers.io,
-            reusableBuffer = serializedBuffer,
+            reusableBuffer = workerBuffer,
             nowNs = ctx.perf::nowNs,
             encodeTo = { out -> encoderSession.encode(frame.bitmap, ctx.options.quality, out) },
             onRecycleFrame = { frame.recycle() },
+            onUriPublished = { uri ->
+                ctx.savedUris.add(uri)
+                ctx.onPartialUriSaved(uri)
+            },
         )
-        if (!result.encoded) {
-            return ExportFrameOutcome(encoded = false, savedUri = null)
-        }
+        if (!result.encoded) return false
         ctx.perf.recordWorker(
             frameIndex = frame.index,
             recvWaitNs = recvWaitNs,
@@ -581,10 +575,8 @@ class ExtractionPipeline(
             writeNs = result.writeNs,
             writtenBytes = result.bytesWritten,
         )
-        return ExportFrameOutcome(encoded = true, savedUri = result.savedUri)
+        return true
     }
-
-    private data class ExportFrameOutcome(val encoded: Boolean, val savedUri: String?)
 
     private data class ThumbWorkerContext(
         val batchId: String,
@@ -653,12 +645,12 @@ internal class ReusableByteArrayOutputStream(private val initialCapacity: Int, p
 /**
  * Pure-Kotlin export write dispatcher shared by [ExtractionPipeline] and JVM unit tests.
  *
- * - When [session.supportsConcurrentWrites] is true (e.g. MediaStore, ShareCache), streams directly
- *   without acquiring [saverMutex], recycling the frame immediately once [encodeTo] returns (even
- *   before the destination publishes or if the session fails before encoding).
- * - When [session.supportsConcurrentWrites] is false (e.g. ZIP archive), encodes into [reusableBuffer]
- *   (or a fresh buffer) on the caller's CPU dispatcher, recycles immediately, then writes the valid
- *   slice under [saverMutex] on [ioDispatcher].
+ * Always encodes on the caller's CPU dispatcher into [reusableBuffer] (immediately recycling the
+ * decoded frame before touching IO locks or writer permits), then:
+ * - When [session.supportsConcurrentWrites] is true (MediaStore, ShareCache), writes concurrently
+ *   without [saverMutex] so all CPU workers overlap with bounded IO writers.
+ * - When [session.supportsConcurrentWrites] is false (ZIP archive), writes under [saverMutex] on
+ *   [ioDispatcher].
  */
 internal suspend fun dispatchFrameExportWrite(
     filename: String,
@@ -669,6 +661,7 @@ internal suspend fun dispatchFrameExportWrite(
     nowNs: () -> Long = { 0L },
     encodeTo: (java.io.OutputStream) -> Boolean,
     onRecycleFrame: () -> Unit,
+    onUriPublished: (String) -> Unit = {},
 ): io.github.barybht.unreel.storage.StreamWriteResult {
     val recycled = java.util.concurrent.atomic.AtomicBoolean(false)
     val recycleOnce = {
@@ -676,64 +669,50 @@ internal suspend fun dispatchFrameExportWrite(
             onRecycleFrame()
         }
     }
+    val buffer = reusableBuffer?.also { it.resetForNextFrame() }
+        ?: ReusableByteArrayOutputStream(
+            initialCapacity = DEFAULT_SERIALIZED_ENCODE_BUFFER_BYTES,
+            maxRetainedCapacity = DEFAULT_SERIALIZED_ENCODE_BUFFER_BYTES,
+        )
+    val encStart = nowNs()
+    val ok = try {
+        encodeTo(buffer)
+    } finally {
+        recycleOnce()
+    }
+    val encNs = nowNs() - encStart
+    if (!ok) {
+        return io.github.barybht.unreel.storage.StreamWriteResult(
+            encoded = false,
+            savedUri = null,
+            bytesWritten = 0L,
+            encodeNs = encNs,
+        )
+    }
+    val rawBytes = buffer.rawBuffer()
+    val byteLen = buffer.length()
     return if (session.supportsConcurrentWrites) {
-        val totalStart = nowNs()
-        val result = try {
-            session.writeFrameStream(filename) { out ->
-                try {
-                    encodeTo(out)
-                } finally {
-                    recycleOnce()
-                }
-            }
-        } finally {
-            recycleOnce()
-        }
-        val hasStageTimings = result.encodeNs > 0L || result.writeNs > 0L || result.waitNs > 0L
-        if (hasStageTimings || !result.encoded) {
-            result
-        } else {
-            result.copy(writeNs = nowNs() - totalStart)
-        }
+        val writeStart = nowNs()
+        val ioResult = session.writeEncodedFrame(filename, rawBytes, byteLen, onUriPublished)
+        val hasIoTimings = ioResult.writeNs > 0L || ioResult.waitNs > 0L
+        ioResult.copy(
+            encodeNs = encNs,
+            writeNs = if (hasIoTimings) ioResult.writeNs else nowNs() - writeStart,
+        )
     } else {
-        val buffer = reusableBuffer?.also { it.resetForNextFrame() }
-            ?: ReusableByteArrayOutputStream(
-                initialCapacity = DEFAULT_SERIALIZED_ENCODE_BUFFER_BYTES,
-                maxRetainedCapacity = DEFAULT_SERIALIZED_ENCODE_BUFFER_BYTES,
-            )
-        val encStart = nowNs()
-        val ok = try {
-            encodeTo(buffer)
-        } finally {
-            recycleOnce()
-        }
-        val encNs = nowNs() - encStart
-        if (!ok) {
-            return io.github.barybht.unreel.storage.StreamWriteResult(
-                encoded = false,
-                savedUri = null,
-                bytesWritten = 0L,
-                encodeNs = encNs,
-            )
-        }
-        val rawBytes = buffer.rawBuffer()
-        val byteLen = buffer.length()
         val lockReqNs = nowNs()
         var lockWaitNs = 0L
         var writeNs = 0L
-        val savedUri = saverMutex.withLock {
+        val ioResult = saverMutex.withLock {
             val acquiredNs = nowNs()
             lockWaitNs = acquiredNs - lockReqNs
-            val uri = withContext(ioDispatcher) {
-                session.writeFrame(filename, rawBytes, byteLen)
+            val res = withContext(ioDispatcher) {
+                session.writeEncodedFrame(filename, rawBytes, byteLen, onUriPublished)
             }
             writeNs = nowNs() - acquiredNs
-            uri
+            res
         }
-        io.github.barybht.unreel.storage.StreamWriteResult(
-            encoded = true,
-            savedUri = savedUri,
-            bytesWritten = byteLen.toLong(),
+        ioResult.copy(
             encodeNs = encNs,
             waitNs = lockWaitNs,
             writeNs = writeNs,

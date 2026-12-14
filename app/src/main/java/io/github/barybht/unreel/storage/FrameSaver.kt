@@ -44,6 +44,28 @@ interface FrameSaveSession {
         writeFrame(filename, if (length == bytes.size) bytes else bytes.copyOf(length))
 
     /**
+     * Writes pre-encoded `bytes[0 until length]` directly to the destination, invoking
+     * [onUriPublished] synchronously as soon as a gallery/file URI becomes visible (before any
+     * trailing suspension point that could drop it on cancellation).
+     */
+    suspend fun writeEncodedFrame(
+        filename: String,
+        bytes: ByteArray,
+        length: Int,
+        onUriPublished: (String) -> Unit = {},
+    ): StreamWriteResult {
+        val uri = writeFrame(filename, bytes, length)
+        if (uri != null) {
+            onUriPublished(uri)
+        }
+        return StreamWriteResult(
+            encoded = true,
+            savedUri = uri,
+            bytesWritten = length.toLong(),
+        )
+    }
+
+    /**
      * Streams encoded bytes directly into the destination without materializing an intermediate
      * [ByteArray]. Implementations default to buffering and delegating to [writeFrame].
      */

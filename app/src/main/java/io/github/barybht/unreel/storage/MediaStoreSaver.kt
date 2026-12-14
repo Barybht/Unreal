@@ -16,6 +16,8 @@ import io.github.barybht.unreel.encoding.ImageFormat
 import io.github.barybht.unreel.engine.FilenameBuilder
 import io.github.barybht.unreel.engine.TimedOutputStream
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
@@ -31,9 +33,9 @@ import java.util.concurrent.atomic.AtomicLong
  * Saves extracted frames directly into `Pictures/Unreel/<video-name>/` via Android's [MediaStore]
  * using `IS_PENDING` without requiring any runtime storage permission (API 29+).
  *
- * Supports direct concurrent streaming on [DispatcherProvider.io] bounded to at most
- * [maxConcurrentWriters] in-flight MediaStore entries so encoding and `MediaProvider` IPC overlap
- * without temporary cache staging or exhausting FUSE writer threads.
+ * Supports concurrent writes on [DispatcherProvider.io] bounded to at most [maxConcurrentWriters]
+ * in-flight MediaStore entries so CPU encoding across all workers overlaps cleanly with
+ * `MediaProvider` IPC without temporary cache staging or exhausting FUSE writer threads.
  */
 class MediaStoreSaver(
     private val context: Context,
@@ -105,12 +107,58 @@ class MediaStoreSaver(
         private val publishTotalNs = AtomicLong(0L)
         private val bytesTotal = AtomicLong(0L)
 
-        override suspend fun writeFrame(filename: String, bytes: ByteArray): String? {
-            val result = writeFrameStream(filename) { out ->
-                out.write(bytes)
-                true
+        override suspend fun writeFrame(filename: String, bytes: ByteArray): String? =
+            writeEncodedFrame(filename, bytes, bytes.size).savedUri
+
+        override suspend fun writeFrame(filename: String, bytes: ByteArray, length: Int): String? =
+            writeEncodedFrame(filename, bytes, length).savedUri
+
+        override suspend fun writeEncodedFrame(
+            filename: String,
+            bytes: ByteArray,
+            length: Int,
+            onUriPublished: (String) -> Unit,
+        ): StreamWriteResult = withContext(dispatchers.io) {
+            val debug = BuildConfig.DEBUG
+            val waitStartNs = if (debug) System.nanoTime() else 0L
+            writeSemaphore.withPermit {
+                currentCoroutineContext().ensureActive()
+                val t0 = if (debug) System.nanoTime() else 0L
+                val waitNs = if (debug) t0 - waitStartNs else 0L
+                val uri = insertPendingEntry(filename)
+                val t1 = if (debug) System.nanoTime() else 0L
+                val insertNs = if (debug) t1 - t0 else 0L
+
+                try {
+                    writeSliceToUri(uri, bytes, length)
+                    val t2 = if (debug) System.nanoTime() else 0L
+                    val streamNs = if (debug) t2 - t1 else 0L
+                    currentCoroutineContext().ensureActive()
+                    publishEntry(uri)
+                    val publishNs = if (debug) System.nanoTime() - t2 else 0L
+                    val uriStr = uri.toString()
+                    writtenUris.add(uriStr)
+                    onUriPublished(uriStr)
+                    if (debug) {
+                        recordPerf(insertNs, streamNs, publishNs, length.toLong())
+                    }
+                    StreamWriteResult(
+                        encoded = true,
+                        savedUri = uriStr,
+                        bytesWritten = length.toLong(),
+                        encodeNs = 0L,
+                        waitNs = waitNs,
+                        writeNs = insertNs + streamNs + publishNs,
+                    )
+                } catch (e: CancellationException) {
+                    runCatching { resolver.delete(uri, null, null) }
+                    throw e
+                } catch (e: Exception) {
+                    runCatching { resolver.delete(uri, null, null) }
+                    logger.warn(TAG, "Cleaned up pending MediaStore entry after write failure", e)
+                    throw e
+                }
             }
-            return result.savedUri
         }
 
         override suspend fun writeFrameStream(
@@ -120,6 +168,7 @@ class MediaStoreSaver(
             val debug = BuildConfig.DEBUG
             val waitStartNs = if (debug) System.nanoTime() else 0L
             writeSemaphore.withPermit {
+                currentCoroutineContext().ensureActive()
                 val t0 = if (debug) System.nanoTime() else 0L
                 val waitNs = if (debug) t0 - waitStartNs else 0L
                 val uri = insertPendingEntry(filename)
@@ -139,18 +188,15 @@ class MediaStoreSaver(
                             writeNs = insertNs + streamStats.streamWriteNs,
                         )
                     }
+                    currentCoroutineContext().ensureActive()
                     val tPub0 = if (debug) System.nanoTime() else 0L
                     publishEntry(uri)
                     val publishNs = if (debug) System.nanoTime() - tPub0 else 0L
-                    if (debug) {
-                        perfCount.incrementAndGet()
-                        insertTotalNs.addAndGet(insertNs)
-                        streamTotalNs.addAndGet(streamStats.streamWriteNs)
-                        publishTotalNs.addAndGet(publishNs)
-                        bytesTotal.addAndGet(streamStats.bytesWritten)
-                    }
                     val uriStr = uri.toString()
                     writtenUris.add(uriStr)
+                    if (debug) {
+                        recordPerf(insertNs, streamStats.streamWriteNs, publishNs, streamStats.bytesWritten)
+                    }
                     StreamWriteResult(
                         encoded = true,
                         savedUri = uriStr,
@@ -181,6 +227,19 @@ class MediaStoreSaver(
                 ?: throw IOException("MediaStore failed to allocate entry")
         }
 
+        private fun writeSliceToUri(uri: Uri, bytes: ByteArray, length: Int) {
+            val rawStream = resolver.openOutputStream(uri)
+                ?: throw IOException("Failed to open MediaStore output stream")
+            rawStream.use { out ->
+                var offset = 0
+                while (offset < length) {
+                    val chunk = minOf(STREAM_BUFFER_BYTES, length - offset)
+                    out.write(bytes, offset, chunk)
+                    offset += chunk
+                }
+            }
+        }
+
         private fun streamEncodedBytes(uri: Uri, encodeTo: (OutputStream) -> Boolean, debug: Boolean): StreamStats {
             val rawStream = resolver.openOutputStream(uri)
                 ?: throw IOException("Failed to open MediaStore output stream")
@@ -209,6 +268,14 @@ class MediaStoreSaver(
                 put(MediaStore.Images.Media.IS_PENDING, 0)
             }
             resolver.update(uri, publish, null, null)
+        }
+
+        private fun recordPerf(insertNs: Long, streamNs: Long, publishNs: Long, bytes: Long) {
+            perfCount.incrementAndGet()
+            insertTotalNs.addAndGet(insertNs)
+            streamTotalNs.addAndGet(streamNs)
+            publishTotalNs.addAndGet(publishNs)
+            bytesTotal.addAndGet(bytes)
         }
 
         override suspend fun finish(): List<String> {
