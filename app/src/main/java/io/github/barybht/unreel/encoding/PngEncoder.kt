@@ -6,12 +6,28 @@ import android.graphics.Bitmap
 import java.io.OutputStream
 
 /**
- * Lossless PNG encoder using Android's built-in [Bitmap.CompressFormat.PNG].
+ * Lossless PNG encoder using [FastPngWriter] (24-bit RGB, `Deflater.BEST_SPEED`) for opaque
+ * `ARGB_8888` video frames, falling back to Android's [Bitmap.CompressFormat.PNG] for bitmaps
+ * that carry alpha or use other pixel configs.
  */
 class PngEncoder : ImageEncoder {
     override val format: ImageFormat = ImageFormat.PNG
     override val usesQuality: Boolean = false
 
-    override fun encode(bitmap: Bitmap, quality: Int, out: OutputStream): Boolean =
-        bitmap.compress(Bitmap.CompressFormat.PNG, QualityMapper.MAX_QUALITY, out)
+    override fun encode(bitmap: Bitmap, quality: Int, out: OutputStream): Boolean {
+        if (!isOpaqueArgb(bitmap)) {
+            return bitmap.compress(Bitmap.CompressFormat.PNG, QualityMapper.MAX_QUALITY, out)
+        }
+        val width = bitmap.width
+        val height = bitmap.height
+        FastPngWriter.writeRgb(width = width, height = height, out = out) { dst, startY, rows ->
+            bitmap.getPixels(dst, 0, width, 0, startY, width, rows)
+        }
+        return true
+    }
+
+    private fun isOpaqueArgb(bitmap: Bitmap): Boolean {
+        if (bitmap.config != Bitmap.Config.ARGB_8888 || bitmap.hasAlpha()) return false
+        return bitmap.width > 0 && bitmap.height > 0
+    }
 }

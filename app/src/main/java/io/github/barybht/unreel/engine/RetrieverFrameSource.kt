@@ -170,12 +170,17 @@ class RetrieverFrameSource(
         }
 
     private fun ensureSoftwareBitmap(bitmap: Bitmap, stats: RetrieverPerfStats?): Bitmap {
-        if (bitmap.config != Bitmap.Config.HARDWARE) return bitmap
-        val startNs = if (stats != null) System.nanoTime() else 0L
-        val copy = bitmap.copy(Bitmap.Config.ARGB_8888, false)
-        bitmap.recycle()
-        stats?.recordHwCopy(System.nanoTime() - startNs)
-        return copy ?: throw OutOfMemoryExtractionException(OutOfMemoryError("Failed to copy hardware bitmap"))
+        val software = if (bitmap.config != Bitmap.Config.HARDWARE) {
+            bitmap
+        } else {
+            val startNs = if (stats != null) System.nanoTime() else 0L
+            val copy = bitmap.copy(Bitmap.Config.ARGB_8888, false)
+            bitmap.recycle()
+            stats?.recordHwCopy(System.nanoTime() - startNs)
+            copy ?: throw OutOfMemoryExtractionException(OutOfMemoryError("Failed to copy hardware bitmap"))
+        }
+        runCatching { software.setHasAlpha(false) }
+        return software
     }
 
     override fun close() {

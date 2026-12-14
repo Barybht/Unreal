@@ -22,6 +22,7 @@ class EncodersInstrumentedTest {
         val registry = EncoderRegistry()
         val bitmap = Bitmap.createBitmap(64, 48, Bitmap.Config.ARGB_8888).apply {
             eraseColor(Color.rgb(255, 107, 53))
+            setHasAlpha(false)
         }
         try {
             val cases = listOf(
@@ -43,8 +44,31 @@ class EncodersInstrumentedTest {
                 assertNotNull("Decoded bitmap was null for $format q=$quality", decoded)
                 assertEquals(64, decoded.width)
                 assertEquals(48, decoded.height)
+                if (format == ImageFormat.PNG) {
+                    assertEquals(Color.rgb(255, 107, 53), decoded.getPixel(10, 10))
+                }
                 decoded.recycle()
             }
+        } finally {
+            bitmap.recycle()
+        }
+    }
+
+    @Test
+    fun pngEncoderPreservesAlphaViaBitmapCompressFallback() {
+        val pngEncoder = EncoderRegistry().encoderFor(ImageFormat.PNG)
+        val bitmap = Bitmap.createBitmap(16, 16, Bitmap.Config.ARGB_8888).apply {
+            setHasAlpha(true)
+            eraseColor(Color.argb(128, 40, 120, 200))
+        }
+        try {
+            val out = ByteArrayOutputStream()
+            assertTrue(pngEncoder.encode(bitmap, 100, out))
+            val bytes = out.toByteArray()
+            val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+            assertNotNull(decoded)
+            assertEquals(128, Color.alpha(decoded.getPixel(4, 4)))
+            decoded.recycle()
         } finally {
             bitmap.recycle()
         }
