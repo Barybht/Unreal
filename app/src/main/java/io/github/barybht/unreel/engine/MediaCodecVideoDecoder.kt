@@ -358,7 +358,7 @@ internal class MediaCodecVideoDecoder(private val context: Context, private val 
                 outIndex == MediaCodec.INFO_TRY_AGAIN_LATER -> Unit
 
                 outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                    logger.debug(TAG, "Output format changed: ${codec.outputFormat}")
+                    logOutputFormatChanged(codec.outputFormat)
                 }
 
                 outIndex >= 0 -> {
@@ -499,6 +499,31 @@ internal class MediaCodecVideoDecoder(private val context: Context, private val 
         }
     }
 
+    private fun logOutputFormatChanged(format: MediaFormat) {
+        if (!BuildConfig.DEBUG) {
+            logger.debug(TAG, "Output format changed: $format")
+            return
+        }
+        val msg = String.format(
+            Locale.US,
+            "CODEC_OUT_FORMAT size=%sx%s stride=%s slice=%s crop=(%s,%s,%s,%s) " +
+                "colorFmt=%s std=%s range=%s transfer=%s",
+            format.getIntOrNull(MediaFormat.KEY_WIDTH)?.toString() ?: "?",
+            format.getIntOrNull(MediaFormat.KEY_HEIGHT)?.toString() ?: "?",
+            format.getIntOrNull(MediaFormat.KEY_STRIDE)?.toString() ?: "?",
+            format.getIntOrNull(MediaFormat.KEY_SLICE_HEIGHT)?.toString() ?: "?",
+            format.getIntOrNull(KEY_CROP_LEFT)?.toString() ?: "?",
+            format.getIntOrNull(KEY_CROP_TOP)?.toString() ?: "?",
+            format.getIntOrNull(KEY_CROP_RIGHT)?.toString() ?: "?",
+            format.getIntOrNull(KEY_CROP_BOTTOM)?.toString() ?: "?",
+            format.getIntOrNull(MediaFormat.KEY_COLOR_FORMAT)?.toString() ?: "?",
+            format.getIntOrNull(MediaFormat.KEY_COLOR_STANDARD)?.toString() ?: "?",
+            format.getIntOrNull(MediaFormat.KEY_COLOR_RANGE)?.toString() ?: "?",
+            format.getIntOrNull(MediaFormat.KEY_COLOR_TRANSFER)?.toString() ?: "?",
+        )
+        PerfLogStore.log(logger, msg)
+    }
+
     private fun MediaFormat.getIntOrNull(key: String): Int? =
         if (containsKey(key)) runCatching { getInteger(key) }.getOrNull() else null
 
@@ -517,6 +542,10 @@ internal class MediaCodecVideoDecoder(private val context: Context, private val 
     private companion object {
         const val TAG = "MediaCodecVideoDecoder"
         const val VIDEO_MIME_PREFIX = "video/"
+        const val KEY_CROP_LEFT = "crop-left"
+        const val KEY_CROP_TOP = "crop-top"
+        const val KEY_CROP_RIGHT = "crop-right"
+        const val KEY_CROP_BOTTOM = "crop-bottom"
         const val DEQUEUE_TIMEOUT_US = 10_000L
         const val ACTIVE_OUTPUT_TIMEOUT_US = 2_000L
         const val MAX_INPUT_BURST_PER_CYCLE = 16

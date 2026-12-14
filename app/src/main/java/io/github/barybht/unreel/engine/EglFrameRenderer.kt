@@ -234,11 +234,16 @@ internal class EglFrameRenderer(
         val rawOy = stMatrix[13]
         val unshrunk = EglQuadGeometry.unshrinkSurfaceTransformMatrix(stMatrix, rawWidth, rawHeight)
         if (BuildConfig.DEBUG && renderedFrames == 0 && logger != null) {
+            val dataSpaceHex = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                "0x${Integer.toHexString(st.dataSpace)}"
+            } else {
+                "na"
+            }
             PerfLogStore.log(
                 logger,
                 String.format(
                     Locale.US,
-                    "EGL_FRAME0 raw=%dx%d out=%dx%d rot=%d supersample=%b unshrunk=%b " +
+                    "EGL_FRAME0 raw=%dx%d out=%dx%d rot=%d supersample=%b unshrunk=%b ds=%s " +
                         "stRaw=(%.5f,%.5f,%.5f,%.5f) stUsed=(%.5f,%.5f,%.5f,%.5f)",
                     rawWidth,
                     rawHeight,
@@ -247,6 +252,7 @@ internal class EglFrameRenderer(
                     normalizedRotation,
                     useSupersampling,
                     unshrunk,
+                    dataSpaceHex,
                     rawSx,
                     rawOx,
                     rawSy,

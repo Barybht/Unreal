@@ -35,6 +35,7 @@ object PerfLogStore {
         " START ",
         " SUMMARY ",
         " MEDIACODEC_OPEN ",
+        " CODEC_OUT_FORMAT ",
         " MEDIACODEC_SUMMARY ",
         " MEDIACODEC_FALLBACK ",
         " EGL_FRAME0 ",
