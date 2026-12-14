@@ -1,0 +1,167 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+package io.github.barybht.unreel.storage
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.net.Uri
+import android.util.LruCache
+import androidx.core.content.FileProvider
+import io.github.barybht.unreel.core.DispatcherProvider
+import io.github.barybht.unreel.encoding.ImageFormat
+import kotlinx.coroutines.withContext
+import java.io.File
+
+/**
+ * Abstraction over thumbnail and share-cache storage so ViewModels and pipelines can be tested with fakes.
+ */
+interface ThumbCacheStore {
+    fun createThumbFile(batchId: String, frameIndex: Int): File
+
+    suspend fun loadThumbnail(path: String, reqWidthPx: Int = 512): Bitmap?
+
+    fun clearBatch(batchId: String)
+
+    suspend fun clearAll()
+
+    suspend fun cacheSizeBytes(): Long
+
+    fun createShareSaver(): FrameSaver
+}
+
+/**
+ * Manages cached browsing thumbnails (~512px JPEG) and transient share files using Android's
+ * [BitmapFactory] and [LruCache].
+ */
+class ThumbCache(private val context: Context, private val dispatchers: DispatcherProvider) : ThumbCacheStore {
+    private val thumbsRoot: File = File(context.cacheDir, THUMBS_DIR)
+
+    private val shareRoot: File = File(context.cacheDir, SHARE_DIR)
+
+    private val createdBatchDirs = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+
+    private val memoryCache = object : LruCache<String, Bitmap>(CACHE_SIZE_KB) {
+        override fun sizeOf(key: String, value: Bitmap): Int = (value.byteCount / BYTES_PER_KB).coerceAtLeast(1)
+    }
+
+    override fun createThumbFile(batchId: String, frameIndex: Int): File {
+        val safeBatch = batchId.replace(SAFE_ID_REGEX, "_")
+        val dir = File(thumbsRoot, safeBatch)
+        if (createdBatchDirs.add(safeBatch) || !dir.exists()) {
+            dir.mkdirs()
+        }
+        return File(dir, "frame_$frameIndex.jpg")
+    }
+
+    /**
+     * Loads a thumbnail from memory cache or decodes it from disk using `inSampleSize`.
+     */
+    override suspend fun loadThumbnail(path: String, reqWidthPx: Int): Bitmap? {
+        memoryCache.get(path)?.let { if (!it.isRecycled) return it }
+        return withContext(dispatchers.io) {
+            val file = File(path)
+            if (!file.exists()) return@withContext null
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(path, bounds)
+            val sampleSize = calculateInSampleSize(bounds.outWidth, bounds.outHeight, reqWidthPx)
+            val decodeOptions = BitmapFactory.Options().apply {
+                inSampleSize = sampleSize
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            val bitmap = BitmapFactory.decodeFile(path, decodeOptions)
+            if (bitmap != null) {
+                memoryCache.put(path, bitmap)
+            }
+            bitmap
+        }
+    }
+
+    override fun clearBatch(batchId: String) {
+        val safeBatch = batchId.replace(SAFE_ID_REGEX, "_")
+        createdBatchDirs.remove(safeBatch)
+        File(thumbsRoot, safeBatch).deleteRecursively()
+        memoryCache.evictAll()
+    }
+
+    override suspend fun clearAll() {
+        withContext(dispatchers.io) {
+            createdBatchDirs.clear()
+            memoryCache.evictAll()
+            thumbsRoot.deleteRecursively()
+            shareRoot.deleteRecursively()
+        }
+    }
+
+    override suspend fun cacheSizeBytes(): Long = withContext(dispatchers.io) {
+        directorySize(thumbsRoot) + directorySize(shareRoot)
+    }
+
+    /**
+     * Creates a [FrameSaver] that writes files into `cacheDir/share/` and returns [FileProvider] URIs
+     * ready for Android `ACTION_SEND` / `ACTION_SEND_MULTIPLE`.
+     */
+    override fun createShareSaver(): FrameSaver = ShareCacheSaver(context, shareRoot, dispatchers)
+
+    private fun directorySize(dir: File): Long {
+        if (!dir.exists()) return 0L
+        return dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+    }
+
+    private fun calculateInSampleSize(rawWidth: Int, rawHeight: Int, reqSize: Int): Int {
+        var inSampleSize = 1
+        if (rawWidth > reqSize || rawHeight > reqSize) {
+            val halfW = rawWidth / 2
+            val halfH = rawHeight / 2
+            while ((halfW / inSampleSize) >= reqSize && (halfH / inSampleSize) >= reqSize) {
+                inSampleSize *= 2
+            }
+        }
+        return inSampleSize.coerceAtLeast(1)
+    }
+
+    private class ShareCacheSaver(
+        private val context: Context,
+        private val shareRoot: File,
+        private val dispatchers: DispatcherProvider,
+    ) : FrameSaver {
+        override suspend fun beginSession(sanitizedBaseName: String, format: ImageFormat): FrameSaveSession =
+            withContext(dispatchers.io) {
+                shareRoot.deleteRecursively()
+                shareRoot.mkdirs()
+                val authority = "${context.packageName}.fileprovider"
+                object : FrameSaveSession {
+                    private val uris = mutableListOf<String>()
+                    override val destinationDisplayName: String = sanitizedBaseName
+
+                    override suspend fun writeFrame(filename: String, bytes: ByteArray): String {
+                        val file = File(shareRoot, filename)
+                        file.writeBytes(bytes)
+                        val uri: Uri = FileProvider.getUriForFile(context, authority, file)
+                        val uriStr = uri.toString()
+                        uris.add(uriStr)
+                        return uriStr
+                    }
+
+                    override suspend fun finish(): List<String> = uris.toList()
+
+                    override suspend fun abort() {
+                        shareRoot.deleteRecursively()
+                    }
+                }
+            }
+
+        override suspend fun deleteBatch(uris: List<String>): Int = withContext(dispatchers.io) {
+            shareRoot.deleteRecursively()
+            uris.size
+        }
+    }
+
+    private companion object {
+        const val THUMBS_DIR = "thumbs"
+        const val SHARE_DIR = "share"
+        const val CACHE_SIZE_KB = 32 * 1024
+        const val BYTES_PER_KB = 1024
+        val SAFE_ID_REGEX = Regex("""[^A-Za-z0-9_-]""")
+    }
+}

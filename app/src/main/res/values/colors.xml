@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="unreel_splash_bg">#FFF8F6</color>
+    <color name="unreel_splash_medallion_edge">#1C110D</color>
+    <color name="unreel_splash_medallion_rim">#4D3228</color>
+</resources>
