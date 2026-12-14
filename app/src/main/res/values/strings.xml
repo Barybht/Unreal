@@ -314,6 +314,12 @@
     <string name="about_licenses">Open-source licenses</string>
     <!-- Action to copy diagnostic details for GitHub bug reports -->
     <string name="about_copy_diagnostics">Copy diagnostics</string>
+    <!-- Debug-only action to export UnreelPerf timing summary to a shareable text file -->
+    <string name="about_share_perf_log" translatable="false">Export performance log (Debug)</string>
+    <!-- Debug-only subtitle for exporting UnreelPerf timings -->
+    <string name="about_share_perf_log_subtitle" translatable="false">Share UnreelPerf timing summary (.txt)</string>
+    <!-- Debug-only share chooser title for performance log -->
+    <string name="share_perf_log_chooser_title" translatable="false">Share performance log</string>
     <!-- Summary note shown at the top of the Open-source licenses view -->
     <string name="licenses_summary">Unreel is licensed under GNU GPL v3.0 or later. All bundled runtime libraries are FOSS and GPLv3-compatible.</string>
 

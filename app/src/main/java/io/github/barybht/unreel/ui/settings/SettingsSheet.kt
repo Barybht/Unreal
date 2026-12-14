@@ -94,6 +94,7 @@ fun SettingsSheet(
     onCopyDiagnostics: () -> Unit,
     onOpenSourceCode: () -> Unit,
     modifier: Modifier = Modifier,
+    onSharePerfLog: () -> Unit = {},
 ) {
     if (!open) return
 
@@ -120,6 +121,7 @@ fun SettingsSheet(
             onClearCache = onClearCache,
             onCopyDiagnostics = onCopyDiagnostics,
             onOpenSourceCode = onOpenSourceCode,
+            onSharePerfLog = onSharePerfLog,
         )
     }
 }
@@ -138,6 +140,7 @@ internal fun SettingsSheetContent(
     onCopyDiagnostics: () -> Unit,
     onOpenSourceCode: () -> Unit,
     modifier: Modifier = Modifier,
+    onSharePerfLog: () -> Unit = {},
 ) {
     var showingLicenses by rememberSaveable { mutableStateOf(false) }
 
@@ -170,6 +173,7 @@ internal fun SettingsSheetContent(
                     onCopyDiagnostics = onCopyDiagnostics,
                     onOpenLicenses = { showingLicenses = true },
                     onOpenSourceCode = onOpenSourceCode,
+                    onSharePerfLog = onSharePerfLog,
                 )
             }
         }
@@ -247,6 +251,7 @@ private fun SettingsCardsBody(
     onCopyDiagnostics: () -> Unit,
     onOpenLicenses: () -> Unit,
     onOpenSourceCode: () -> Unit,
+    onSharePerfLog: () -> Unit = {},
 ) {
     val context = LocalContext.current
 
@@ -336,6 +341,7 @@ private fun SettingsCardsBody(
             onCopyDiagnostics = onCopyDiagnostics,
             onOpenLicenses = onOpenLicenses,
             onOpenSourceCode = onOpenSourceCode,
+            onSharePerfLog = onSharePerfLog,
         )
 
         Spacer(modifier = Modifier.height(Spacing.xs))
@@ -485,7 +491,12 @@ private fun ThemeSection(selectedTheme: ThemeMode, onThemeSelected: (ThemeMode) 
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
-private fun AboutCard(onCopyDiagnostics: () -> Unit, onOpenLicenses: () -> Unit, onOpenSourceCode: () -> Unit) {
+private fun AboutCard(
+    onCopyDiagnostics: () -> Unit,
+    onOpenLicenses: () -> Unit,
+    onOpenSourceCode: () -> Unit,
+    onSharePerfLog: () -> Unit,
+) {
     Card(
         colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -536,6 +547,20 @@ private fun AboutCard(onCopyDiagnostics: () -> Unit, onOpenLicenses: () -> Unit,
                 trailingIconRes = R.drawable.ic_copy,
                 onClick = onCopyDiagnostics,
             )
+
+            if (BuildConfig.DEBUG) {
+                HorizontalDivider(
+                    color = MaterialTheme.colorScheme.outlineVariant,
+                    modifier = Modifier.padding(horizontal = Spacing.md),
+                )
+
+                AboutListRow(
+                    title = stringResource(R.string.about_share_perf_log),
+                    subtitle = stringResource(R.string.about_share_perf_log_subtitle),
+                    trailingIconRes = R.drawable.ic_share,
+                    onClick = onSharePerfLog,
+                )
+            }
 
             HorizontalDivider(
                 color = MaterialTheme.colorScheme.outlineVariant,

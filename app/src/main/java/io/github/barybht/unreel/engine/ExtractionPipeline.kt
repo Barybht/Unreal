@@ -117,6 +117,9 @@ class ExtractionPipeline(
         val collected = ArrayList<ExtractedFrameItem>(total)
         val jpegEncoder = encoderRegistry.encoderFor(ImageFormat.JPEG)
         val targetByIndex = plan.targets.associateBy { it.index }
+        val perf = ExtractionPerfRecorder(logger, passName = "THUMBNAILS")
+        perf.logStart(video, options, plan, THUMB_MAX_WIDTH_PX, ENCODER_WORKERS, CHANNEL_CAPACITY)
+        var outcome = "COMPLETED"
 
         try {
             frameSourceFactory.open(video.uriString).use { source ->
@@ -127,8 +130,14 @@ class ExtractionPipeline(
                     )
                     val producer = launch(dispatchers.io) {
                         try {
+                            var mark = perf.nowNs()
                             source.frames(plan, maxWidth = THUMB_MAX_WIDTH_PX).collect { frame ->
+                                val decodedNs = perf.nowNs() - mark
+                                val sendStart = perf.nowNs()
                                 channel.send(frame)
+                                val sendEnd = perf.nowNs()
+                                perf.recordProducer(decodedNs, sendEnd - sendStart)
+                                mark = sendEnd
                             }
                         } finally {
                             channel.close()
@@ -137,16 +146,12 @@ class ExtractionPipeline(
 
                     val workers = List(ENCODER_WORKERS) {
                         launch(dispatchers.default) {
+                            var recvMark = perf.nowNs()
                             for (frame in channel) {
+                                val recvWaitNs = perf.nowNs() - recvMark
                                 currentCoroutineContext().ensureActive()
                                 val thumbFile = thumbCache.createThumbFile(batchId, frame.index)
-                                val encoded = try {
-                                    thumbFile.outputStream().buffered().use { out ->
-                                        jpegEncoder.encode(frame.bitmap, THUMB_JPEG_QUALITY, out)
-                                    }
-                                } finally {
-                                    frame.bitmap.recycle()
-                                }
+                                val encoded = encodeThumbFrame(frame, thumbFile, jpegEncoder, perf, recvWaitNs)
                                 if (encoded) {
                                     val sourceIdx = targetByIndex[frame.index]?.sourceFrameIndex
                                     val item = ExtractedFrameItem(
@@ -171,6 +176,7 @@ class ExtractionPipeline(
                                         ),
                                     )
                                 }
+                                recvMark = perf.nowNs()
                             }
                         }
                     }
@@ -190,15 +196,19 @@ class ExtractionPipeline(
                 ),
             )
         } catch (e: CancellationException) {
+            outcome = "CANCELLED"
             thumbCache.clearBatch(batchId)
             throw e
         } catch (e: OutOfMemoryExtractionException) {
+            outcome = "OOM"
             thumbCache.clearBatch(batchId)
             Result.failure(ExtractionFailureException(ExtractError.OutOfMemory, e))
         } catch (e: OutOfMemoryError) {
+            outcome = "OOM"
             thumbCache.clearBatch(batchId)
             Result.failure(ExtractionFailureException(ExtractError.OutOfMemory, e))
         } catch (e: Exception) {
+            outcome = "FAILED(${e::class.java.simpleName})"
             thumbCache.clearBatch(batchId)
             logger.error(TAG, "Thumbnail extraction failed", e)
             Result.failure(
@@ -207,6 +217,8 @@ class ExtractionPipeline(
                     e,
                 ),
             )
+        } finally {
+            perf.logFinish(outcome)
         }
     }
 
@@ -233,6 +245,10 @@ class ExtractionPipeline(
         val plan = FramePlan(targets = targets, useIndexLookup = useIndexLookup)
         val sanitizedBase = FilenameBuilder.sanitizeBaseName(video.displayName)
         var activeSession: io.github.barybht.unreel.storage.FrameSaveSession? = null
+        val perf = ExtractionPerfRecorder(logger, passName = "EXPORT_${saver::class.java.simpleName}")
+        perf.logStart(video, options, plan, maxWidth, ENCODER_WORKERS, CHANNEL_CAPACITY)
+        var outcome = "COMPLETED"
+        var finishSessionNs = 0L
 
         try {
             val session = saver.beginSession(sanitizedBase, options.format)
@@ -245,8 +261,14 @@ class ExtractionPipeline(
                     )
                     val producer = launch(dispatchers.io) {
                         try {
+                            var mark = perf.nowNs()
                             source.frames(plan, maxWidth = maxWidth).collect { frame ->
+                                val decodedNs = perf.nowNs() - mark
+                                val sendStart = perf.nowNs()
                                 channel.send(frame)
+                                val sendEnd = perf.nowNs()
+                                perf.recordProducer(decodedNs, sendEnd - sendStart)
+                                mark = sendEnd
                             }
                         } finally {
                             channel.close()
@@ -255,27 +277,24 @@ class ExtractionPipeline(
 
                     val workers = List(ENCODER_WORKERS) {
                         launch(dispatchers.default) {
+                            var recvMark = perf.nowNs()
                             for (frame in channel) {
+                                val recvWaitNs = perf.nowNs() - recvMark
                                 currentCoroutineContext().ensureActive()
-                                val encodedBytes = try {
-                                    encodeToBytes(frame.bitmap, options.quality, encoder)
-                                } finally {
-                                    frame.bitmap.recycle()
-                                }
-                                if (encodedBytes != null) {
-                                    val filename = FilenameBuilder.buildFrameFilename(
-                                        sanitizedBase = sanitizedBase,
-                                        frameNumberOneBased = frame.index + 1,
-                                        timeUs = frame.timeUs,
-                                        pattern = options.filenamePattern,
-                                        format = options.format,
-                                    )
-                                    val savedUri = saverMutex.withLock {
-                                        session.writeFrame(filename, encodedBytes)
-                                    }
-                                    if (savedUri != null) {
-                                        saverMutex.withLock { savedUris.add(savedUri) }
-                                        onPartialUriSaved(savedUri)
+                                val writeOutcome = encodeAndWriteExportFrame(
+                                    frame = frame,
+                                    sanitizedBase = sanitizedBase,
+                                    options = options,
+                                    encoder = encoder,
+                                    session = session,
+                                    saverMutex = saverMutex,
+                                    perf = perf,
+                                    recvWaitNs = recvWaitNs,
+                                )
+                                if (writeOutcome.encoded) {
+                                    writeOutcome.savedUri?.let { uri ->
+                                        saverMutex.withLock { savedUris.add(uri) }
+                                        onPartialUriSaved(uri)
                                     }
                                     val done = completed.incrementAndGet()
                                     val elapsed = (clock.elapsedRealtimeMs() - startMs).coerceAtLeast(0L)
@@ -292,6 +311,7 @@ class ExtractionPipeline(
                                         ),
                                     )
                                 }
+                                recvMark = perf.nowNs()
                             }
                         }
                     }
@@ -301,7 +321,9 @@ class ExtractionPipeline(
                 }
             }
 
+            val finishStart = perf.nowNs()
             val finalUris = session.finish()
+            finishSessionNs = perf.nowNs() - finishStart
             val reportedUris = if (finalUris.isNotEmpty()) finalUris else savedUris
             Result.success(
                 SaveBatchResult(
@@ -311,15 +333,19 @@ class ExtractionPipeline(
                 ),
             )
         } catch (e: CancellationException) {
+            outcome = "CANCELLED"
             activeSession?.abort()
             throw e
         } catch (e: OutOfMemoryExtractionException) {
+            outcome = "OOM"
             activeSession?.abort()
             Result.failure(ExtractionFailureException(ExtractError.OutOfMemory, e))
         } catch (e: OutOfMemoryError) {
+            outcome = "OOM"
             activeSession?.abort()
             Result.failure(ExtractionFailureException(ExtractError.OutOfMemory, e))
         } catch (e: Exception) {
+            outcome = "FAILED(${e::class.java.simpleName})"
             activeSession?.abort()
             logger.error(TAG, "Full-resolution export failed", e)
             Result.failure(
@@ -328,6 +354,8 @@ class ExtractionPipeline(
                     e,
                 ),
             )
+        } finally {
+            perf.logFinish(outcome, finishSessionNs)
         }
     }
 
@@ -376,6 +404,88 @@ class ExtractionPipeline(
         }
     }
 
+    private fun encodeThumbFrame(
+        frame: Frame,
+        thumbFile: java.io.File,
+        jpegEncoder: io.github.barybht.unreel.encoding.ImageEncoder,
+        perf: ExtractionPerfRecorder,
+        recvWaitNs: Long,
+    ): Boolean {
+        val totalStart = perf.nowNs()
+        var timedOut: TimedOutputStream? = null
+        val encoded = try {
+            val buffered = thumbFile.outputStream().buffered()
+            val out = if (perf.enabled) TimedOutputStream(buffered).also { timedOut = it } else buffered
+            out.use { stream ->
+                jpegEncoder.encode(frame.bitmap, THUMB_JPEG_QUALITY, stream)
+            }
+        } finally {
+            frame.bitmap.recycle()
+        }
+        val timed = timedOut
+        if (timed != null) {
+            val totalNs = perf.nowNs() - totalStart
+            val encodeNs = (totalNs - timed.writeNs).coerceAtLeast(0L)
+            perf.recordWorker(
+                frameIndex = frame.index,
+                recvWaitNs = recvWaitNs,
+                encodeNs = encodeNs,
+                saverWaitNs = 0L,
+                writeNs = timed.writeNs,
+                writtenBytes = timed.bytesWritten,
+            )
+        }
+        return encoded
+    }
+
+    private suspend fun encodeAndWriteExportFrame(
+        frame: Frame,
+        sanitizedBase: String,
+        options: ExtractOptions,
+        encoder: io.github.barybht.unreel.encoding.ImageEncoder,
+        session: io.github.barybht.unreel.storage.FrameSaveSession,
+        saverMutex: Mutex,
+        perf: ExtractionPerfRecorder,
+        recvWaitNs: Long,
+    ): ExportFrameOutcome {
+        val encStart = perf.nowNs()
+        val encodedBytes = try {
+            encodeToBytes(frame.bitmap, options.quality, encoder)
+        } finally {
+            frame.bitmap.recycle()
+        }
+        val encNs = perf.nowNs() - encStart
+        if (encodedBytes == null) {
+            return ExportFrameOutcome(encoded = false, savedUri = null)
+        }
+        val filename = FilenameBuilder.buildFrameFilename(
+            sanitizedBase = sanitizedBase,
+            frameNumberOneBased = frame.index + 1,
+            timeUs = frame.timeUs,
+            pattern = options.filenamePattern,
+            format = options.format,
+        )
+        val lockReqNs = perf.nowNs()
+        var lockWaitNs = 0L
+        var writeNs = 0L
+        val savedUri = saverMutex.withLock {
+            val acquiredNs = perf.nowNs()
+            lockWaitNs = acquiredNs - lockReqNs
+            val uri = session.writeFrame(filename, encodedBytes)
+            writeNs = perf.nowNs() - acquiredNs
+            uri
+        }
+        perf.recordWorker(
+            frameIndex = frame.index,
+            recvWaitNs = recvWaitNs,
+            encodeNs = encNs,
+            saverWaitNs = lockWaitNs,
+            writeNs = writeNs,
+            writtenBytes = encodedBytes.size.toLong(),
+        )
+        return ExportFrameOutcome(encoded = true, savedUri = savedUri)
+    }
+
     private fun encodeToBytes(
         bitmap: Bitmap,
         quality: Int,
@@ -385,6 +495,8 @@ class ExtractionPipeline(
         val ok = encoder.encode(bitmap, quality, out)
         return if (ok) out.toByteArray() else null
     }
+
+    private data class ExportFrameOutcome(val encoded: Boolean, val savedUri: String?)
 
     private companion object {
         const val TAG = "ExtractionPipeline"

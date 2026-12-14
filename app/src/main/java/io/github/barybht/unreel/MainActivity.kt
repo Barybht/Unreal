@@ -58,6 +58,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.core.net.toUri
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -65,6 +66,7 @@ import androidx.navigationevent.NavigationEventInfo
 import androidx.navigationevent.compose.NavigationBackHandler
 import androidx.navigationevent.compose.rememberNavigationEventState
 import io.github.barybht.unreel.core.DiagnosticsBuilder
+import io.github.barybht.unreel.core.PerfLogStore
 import io.github.barybht.unreel.core.UiText
 import io.github.barybht.unreel.ui.error.ErrorScreen
 import io.github.barybht.unreel.ui.extracting.ExtractingScreen
@@ -85,6 +87,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.time.Duration
 import java.time.Instant
 import android.graphics.Color as AndroidColor
@@ -578,6 +581,13 @@ private fun UnreelAppRoot(viewModel: SessionViewModel, incomingVideoUri: String?
                 context.startActivity(Intent(Intent.ACTION_VIEW, sourceRepoUrl.toUri()))
             }
         },
+        onSharePerfLog = {
+            if (BuildConfig.DEBUG) {
+                scope.launch {
+                    sharePerfLogTextFile(context)
+                }
+            }
+        },
     )
 }
 
@@ -650,5 +660,21 @@ private fun shareFrameUris(context: Context, uriStrings: List<String>, mimeType:
         }
     }
     val chooser = Intent.createChooser(intent, context.getString(R.string.share_frames_chooser_title))
+    runCatching { context.startActivity(chooser) }
+}
+
+private suspend fun sharePerfLogTextFile(context: Context) {
+    val file = withContext(Dispatchers.IO) {
+        PerfLogStore.writeShareFile(context)
+    }
+    val authority = "${context.packageName}.fileprovider"
+    val uri = FileProvider.getUriForFile(context, authority, file)
+    val intent = Intent(Intent.ACTION_SEND).apply {
+        type = "text/plain"
+        putExtra(Intent.EXTRA_STREAM, uri)
+        putExtra(Intent.EXTRA_SUBJECT, file.name)
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    }
+    val chooser = Intent.createChooser(intent, context.getString(R.string.share_perf_log_chooser_title))
     runCatching { context.startActivity(chooser) }
 }
