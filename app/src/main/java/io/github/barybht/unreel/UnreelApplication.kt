@@ -13,6 +13,7 @@ class UnreelApplication : Application() {
         if (BuildConfig.DEBUG) {
             PerfLogStore.init(this)
         }
+        container.thumbCache.cleanupStaleOnStartup()
         val recorder = container.crashRecorder
         val previousHandler = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->

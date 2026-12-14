@@ -668,17 +668,35 @@ class SessionViewModel(
 
     private fun dispatch(event: SessionEvent) {
         var enteredConfiguring = false
+        var retiredBatchId: String? = null
         mutableState.update { current ->
             val next = current.reduce(event)
+            val prevBatch = current.activeBatchId()
+            val nextBatch = next.activeBatchId()
+            if (prevBatch != null && prevBatch != nextBatch) {
+                retiredBatchId = prevBatch
+            }
             enteredConfiguring = current !is SessionState.Configuring &&
                 next is SessionState.Configuring &&
                 next.isEstimatingSample
             next
         }
+        retiredBatchId?.let { batchId ->
+            viewModelScope.launch(dispatchers.io) {
+                thumbCache.clearBatch(batchId)
+                mutableCacheSizeBytes.value = thumbCache.cacheSizeBytes()
+            }
+        }
         if (enteredConfiguring) {
             clearViewerCache()
             scheduleSampleEstimate(immediate = true)
         }
+    }
+
+    private fun SessionState.activeBatchId(): String? = when (this) {
+        is SessionState.Results -> batch.batchId
+        is SessionState.Extracting -> returnToBatch?.batchId
+        else -> null
     }
 
     private fun replacePoster(next: Bitmap?) {
@@ -698,6 +716,9 @@ class SessionViewModel(
     override fun onCleared() {
         activeJob?.cancel()
         estimateJob?.cancel()
+        mutableState.value.activeBatchId()?.let { batchId ->
+            thumbCache.clearBatch(batchId)
+        }
         clearViewerCache()
         replacePoster(null)
     }

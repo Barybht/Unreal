@@ -83,9 +83,7 @@ import io.github.barybht.unreel.ui.theme.Spacing
 import io.github.barybht.unreel.ui.theme.UnreelTheme
 import io.github.barybht.unreel.ui.theme.resolveDarkTheme
 import io.github.barybht.unreel.ui.viewer.ViewerScreen
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.time.Duration
@@ -99,7 +97,6 @@ import android.graphics.Color as AndroidColor
 class MainActivity : ComponentActivity() {
     private var incomingVideoUri by mutableStateOf<String?>(null)
     private var splashExitAnimator: Animator? = null
-    private val cleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         setTheme(R.style.Theme_Unreel)
@@ -159,11 +156,9 @@ class MainActivity : ComponentActivity() {
         splashExitAnimator?.cancel()
         splashExitAnimator = null
         super.onDestroy()
-        if (isFinishing) {
+        if (!isChangingConfigurations) {
             val container = (application as UnreelApplication).container
-            cleanupScope.launch {
-                container.thumbCache.clearAll()
-            }
+            container.thumbCache.clearAllBlocking()
         }
     }
 

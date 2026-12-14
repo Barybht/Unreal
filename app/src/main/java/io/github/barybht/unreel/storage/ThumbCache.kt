@@ -88,13 +88,36 @@ class ThumbCache(private val context: Context, private val dispatchers: Dispatch
         withContext(dispatchers.io) {
             createdBatchDirs.clear()
             memoryCache.evictAll()
-            thumbsRoot.deleteRecursively()
-            shareRoot.deleteRecursively()
+            ThumbCacheFiles.deleteActiveAndStale(context.cacheDir, thumbsRoot, shareRoot)
         }
     }
 
+    /**
+     * Detaches any stale `thumbs/` and `share/` directories left behind by a previous process kill
+     * in `< 1 ms` via atomic rename, then removes all detached directories in the background.
+     */
+    fun cleanupStaleOnStartup() {
+        createdBatchDirs.clear()
+        memoryCache.evictAll()
+        ThumbCacheFiles.detachToStale(context.cacheDir, thumbsRoot, STALE_THUMBS_PREFIX)
+        ThumbCacheFiles.detachToStale(context.cacheDir, shareRoot, STALE_SHARE_PREFIX)
+        startStaleSweepThread(waitTimeoutMs = 0L)
+    }
+
+    /**
+     * Synchronously detaches active caches and waits up to [timeoutMs] for disk deletion so files
+     * are removed before the OS terminates a closing or swiped-away process without risking ANR.
+     */
+    fun clearAllBlocking(timeoutMs: Long = TEARDOWN_DELETE_TIMEOUT_MS) {
+        createdBatchDirs.clear()
+        memoryCache.evictAll()
+        ThumbCacheFiles.detachToStale(context.cacheDir, thumbsRoot, STALE_THUMBS_PREFIX)
+        ThumbCacheFiles.detachToStale(context.cacheDir, shareRoot, STALE_SHARE_PREFIX)
+        startStaleSweepThread(waitTimeoutMs = timeoutMs)
+    }
+
     override suspend fun cacheSizeBytes(): Long = withContext(dispatchers.io) {
-        directorySize(thumbsRoot) + directorySize(shareRoot)
+        ThumbCacheFiles.directorySize(thumbsRoot) + ThumbCacheFiles.directorySize(shareRoot)
     }
 
     /**
@@ -103,9 +126,18 @@ class ThumbCache(private val context: Context, private val dispatchers: Dispatch
      */
     override fun createShareSaver(): FrameSaver = ShareCacheSaver(context, shareRoot, dispatchers)
 
-    private fun directorySize(dir: File): Long {
-        if (!dir.exists()) return 0L
-        return dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+    private fun startStaleSweepThread(waitTimeoutMs: Long) {
+        val worker = Thread(
+            {
+                ThumbCacheFiles.deleteStaleDirectories(context.cacheDir)
+            },
+            "UnreelCacheCleanup",
+        )
+        worker.isDaemon = false
+        worker.start()
+        if (waitTimeoutMs > 0L) {
+            runCatching { worker.join(waitTimeoutMs) }
+        }
     }
 
     private fun calculateInSampleSize(rawWidth: Int, rawHeight: Int, reqSize: Int): Int {
@@ -218,9 +250,52 @@ class ThumbCache(private val context: Context, private val dispatchers: Dispatch
     private companion object {
         const val THUMBS_DIR = "thumbs"
         const val SHARE_DIR = "share"
+        const val STALE_THUMBS_PREFIX = "thumbs_stale_"
+        const val STALE_SHARE_PREFIX = "share_stale_"
+        const val TEARDOWN_DELETE_TIMEOUT_MS = 300L
         const val CACHE_SIZE_KB = 32 * 1024
         const val BYTES_PER_KB = 1024
         const val SHARE_STREAM_BUFFER_BYTES = 128 * 1024
         val SAFE_ID_REGEX = Regex("""[^A-Za-z0-9_-]""")
+    }
+}
+
+/**
+ * Pure filesystem helpers for atomic cache detachment and stale-directory sweeping.
+ */
+internal object ThumbCacheFiles {
+    private val staleCounter = java.util.concurrent.atomic.AtomicLong(0L)
+    private const val STALE_THUMBS_PREFIX = "thumbs_stale_"
+    private const val STALE_SHARE_PREFIX = "share_stale_"
+
+    fun detachToStale(cacheDir: File, activeDir: File, stalePrefix: String): File? {
+        if (!activeDir.exists()) return null
+        val staleDir = File(cacheDir, "$stalePrefix${System.nanoTime()}_${staleCounter.incrementAndGet()}")
+        if (activeDir.renameTo(staleDir)) {
+            return staleDir
+        }
+        activeDir.deleteRecursively()
+        return null
+    }
+
+    fun deleteStaleDirectories(cacheDir: File) {
+        val children = cacheDir.listFiles() ?: return
+        for (child in children) {
+            val name = child.name
+            if (name.startsWith(STALE_THUMBS_PREFIX) || name.startsWith(STALE_SHARE_PREFIX)) {
+                runCatching { child.deleteRecursively() }
+            }
+        }
+    }
+
+    fun deleteActiveAndStale(cacheDir: File, thumbsRoot: File, shareRoot: File) {
+        runCatching { thumbsRoot.deleteRecursively() }
+        runCatching { shareRoot.deleteRecursively() }
+        deleteStaleDirectories(cacheDir)
+    }
+
+    fun directorySize(dir: File): Long {
+        if (!dir.exists()) return 0L
+        return dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
     }
 }

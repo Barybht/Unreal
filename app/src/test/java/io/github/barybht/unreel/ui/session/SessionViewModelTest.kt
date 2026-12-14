@@ -242,6 +242,31 @@ class SessionViewModelTest {
         assertEquals(2, sampleDecodeCalls)
     }
 
+    @Test
+    fun leavingResults_evictsRetiredThumbnailBatchAndUpdatesCacheSize() = runTest {
+        val cache = FakeThumbCacheStore(initialBytes = 50_000L)
+        val vm = createViewModel(
+            metadataResult = MetadataResult.Success(sampleVideo, poster = null),
+            thumbCache = cache,
+        )
+
+        vm.onVideoPicked(sampleVideo.uriString)
+        advanceUntilIdle()
+        vm.onExtractThumbnails()
+        advanceUntilIdle()
+
+        val results = vm.state.value as SessionState.Results
+        val batchId = results.batch.batchId
+        assertTrue(cache.clearedBatchIds.isEmpty())
+
+        vm.onNavigateBack()
+        advanceUntilIdle()
+
+        assertTrue(vm.state.value is SessionState.Configuring)
+        assertEquals(listOf(batchId), cache.clearedBatchIds)
+        assertEquals(0L, vm.cacheSizeBytes.value)
+    }
+
     private fun TestScope.createViewModel(
         metadataResult: MetadataResult,
         prefs: Prefs = FakePrefs(),
@@ -323,13 +348,17 @@ class SessionViewModelTest {
 
     private class FakeThumbCacheStore(initialBytes: Long = 0L) : ThumbCacheStore {
         private var sizeBytes = initialBytes
+        val clearedBatchIds = mutableListOf<String>()
 
         override fun createThumbFile(batchId: String, frameIndex: Int): File =
             File.createTempFile("unreel_test_$frameIndex", ".jpg")
 
         override suspend fun loadThumbnail(path: String, reqWidthPx: Int): Bitmap? = null
 
-        override fun clearBatch(batchId: String) = Unit
+        override fun clearBatch(batchId: String) {
+            clearedBatchIds.add(batchId)
+            sizeBytes = 0L
+        }
 
         override suspend fun clearAll() {
             sizeBytes = 0L
