@@ -417,4 +417,256 @@ class ExtractionPipelineIoTest {
         assertEquals(2, sliceCalls.get())
         assertArrayEquals(byteArrayOf(10, 20, 30), capturedPayloads[1])
     }
+
+    @Test
+    fun orderedPreallocation_preservesSlotOrderAndTimestampsDespiteReversedParallelEncode() = runBlocking {
+        val reservedOrder = Collections.synchronizedList(mutableListOf<Pair<String, Long?>>())
+        val writtenOrder = Collections.synchronizedList(mutableListOf<Pair<Int, String>>())
+        val writingInFlight = AtomicInteger(0)
+        val peakWriters = AtomicInteger(0)
+        val twoWritersActive = CompletableDeferred<Unit>()
+        val writeSemaphore = Semaphore(permits = 3)
+        val mutex = Mutex()
+
+        data class FakeSlot(val id: Int, val filename: String, val captureTimeMs: Long?) :
+            io.github.barybht.unreel.storage.FrameSlotReservation
+
+        val nextId = AtomicInteger(1)
+        val session = object : FrameSaveSession {
+            override val destinationDisplayName: String = "Pictures/Unreel/ordered"
+            override val supportsConcurrentWrites: Boolean = true
+            override val supportsOrderedPreallocation: Boolean = true
+
+            override suspend fun reserveFrameSlot(
+                filename: String,
+                captureTimeMs: Long?,
+            ): io.github.barybht.unreel.storage.FrameSlotReservation {
+                delay(2)
+                reservedOrder.add(filename to captureTimeMs)
+                return FakeSlot(nextId.getAndIncrement(), filename, captureTimeMs)
+            }
+
+            override suspend fun writeFrame(filename: String, bytes: ByteArray): String? = null
+
+            override suspend fun writeEncodedFrame(
+                filename: String,
+                bytes: ByteArray,
+                length: Int,
+                metadata: io.github.barybht.unreel.storage.FrameWriteMetadata,
+                onUriPublished: (String) -> Unit,
+            ): StreamWriteResult = writeSemaphore.withPermit {
+                val active = writingInFlight.incrementAndGet()
+                peakWriters.accumulateAndGet(active, ::maxOf)
+                if (active >= 2) twoWritersActive.complete(Unit)
+                try {
+                    val slot = metadata.reservation as FakeSlot
+                    assertEquals(filename, slot.filename)
+                    assertEquals(metadata.captureTimeMs, slot.captureTimeMs)
+                    twoWritersActive.await()
+                    delay(8)
+                    val uri = "content://media/${slot.id}_$filename"
+                    writtenOrder.add((metadata.orderIndex ?: slot.id) to uri)
+                    onUriPublished(uri)
+                    StreamWriteResult(encoded = true, savedUri = uri, bytesWritten = length.toLong())
+                } finally {
+                    writingInFlight.decrementAndGet()
+                }
+            }
+
+            override suspend fun finish(): List<String> = synchronized(writtenOrder) {
+                writtenOrder.sortedBy { it.first }.map { it.second }
+            }
+
+            override suspend fun abort() = Unit
+        }
+
+        val frameCount = 6
+        val baseMs = computeBatchBaseTimeMs(nowEpochMs = 1_765_756_800_500L, frameCount = frameCount)
+        assertEquals(1_765_756_800_494L, baseMs)
+
+        val reqChannel = kotlinx.coroutines.channels.Channel<SlotReservationRequest>(capacity = frameCount + 2)
+        val allocatorJob = async(Dispatchers.IO) { runOrderedSlotAllocator(reqChannel, session) }
+        val deferreds = List(frameCount) { seq ->
+            val filename = "clip_${String.format(java.util.Locale.US, "%06d", seq + 1)}.png"
+            val captureTimeMs = baseMs + seq
+            val deferred = CompletableDeferred<io.github.barybht.unreel.storage.FrameSlotReservation?>()
+            reqChannel.send(SlotReservationRequest(filename, captureTimeMs, deferred))
+            Triple(seq, filename, captureTimeMs to deferred)
+        }
+        reqChannel.close()
+
+        val workerPool = Executors.newFixedThreadPool(frameCount).asCoroutineDispatcher()
+        try {
+            // Deliberately slow down earlier frames so frame 5 finishes encoding before frame 0.
+            deferreds.map { (seq, filename, pair) ->
+                val (captureTimeMs, deferred) = pair
+                async(workerPool) {
+                    val encodeDelayMs = (frameCount - 1 - seq) * 15L
+                    dispatchFrameExportWrite(
+                        filename = filename,
+                        session = session,
+                        saverMutex = mutex,
+                        ioDispatcher = Dispatchers.IO,
+                        exportMeta = ExportFrameMetadata(
+                            orderIndex = seq,
+                            captureTimeMs = captureTimeMs,
+                            reservationDeferred = deferred,
+                        ),
+                        encodeTo = { out ->
+                            if (encodeDelayMs > 0L) Thread.sleep(encodeDelayMs)
+                            out.write(byteArrayOf(seq.toByte(), 1, 2))
+                            true
+                        },
+                        onRecycleFrame = {},
+                    )
+                }
+            }.awaitAll()
+            allocatorJob.await()
+        } finally {
+            workerPool.close()
+        }
+
+        assertEquals(
+            (0 until frameCount).map { seq ->
+                "clip_${String.format(java.util.Locale.US, "%06d", seq + 1)}.png" to (baseMs + seq)
+            },
+            reservedOrder,
+        )
+        assertEquals(
+            (0 until frameCount).map { seq ->
+                "content://media/${seq + 1}_clip_${String.format(java.util.Locale.US, "%06d", seq + 1)}.png"
+            },
+            session.finish(),
+        )
+        assertTrue("Expected concurrent IO writers (>=2), got ${peakWriters.get()}", peakWriters.get() >= 2)
+        assertTrue("Expected IO semaphore cap <= 3, got ${peakWriters.get()}", peakWriters.get() <= 3)
+    }
+
+    @Test
+    fun orderedPreallocation_releasesReservedSlotsOnEncodeFailureOrCancellation() = runTest {
+        val released = Collections.synchronizedList(mutableListOf<String>())
+        data class NamedSlot(val name: String) : io.github.barybht.unreel.storage.FrameSlotReservation
+
+        val session = object : FrameSaveSession {
+            override val destinationDisplayName: String = "Pictures/Unreel/cleanup"
+            override val supportsConcurrentWrites: Boolean = true
+            override val supportsOrderedPreallocation: Boolean = true
+
+            override suspend fun reserveFrameSlot(
+                filename: String,
+                captureTimeMs: Long?,
+            ): io.github.barybht.unreel.storage.FrameSlotReservation = NamedSlot(filename)
+
+            override suspend fun releaseFrameSlot(reservation: io.github.barybht.unreel.storage.FrameSlotReservation) {
+                released.add((reservation as NamedSlot).name)
+            }
+
+            override suspend fun writeFrame(filename: String, bytes: ByteArray): String? = null
+
+            override suspend fun finish(): List<String> = emptyList()
+
+            override suspend fun abort() = Unit
+        }
+
+        // 1. Already-completed slot released when encoder returns false
+        val failedDeferred = CompletableDeferred<io.github.barybht.unreel.storage.FrameSlotReservation?>()
+        failedDeferred.complete(NamedSlot("enc_false.png"))
+        val falseRes = dispatchFrameExportWrite(
+            filename = "enc_false.png",
+            session = session,
+            saverMutex = Mutex(),
+            ioDispatcher = Dispatchers.IO,
+            exportMeta = ExportFrameMetadata(orderIndex = 0, reservationDeferred = failedDeferred),
+            encodeTo = { false },
+            onRecycleFrame = {},
+        )
+        assertFalse(falseRes.encoded)
+
+        // 2. Already-completed slot released when encoder throws IOException
+        val throwingDeferred = CompletableDeferred<io.github.barybht.unreel.storage.FrameSlotReservation?>()
+        throwingDeferred.complete(NamedSlot("enc_throw.png"))
+        var caught: Throwable? = null
+        try {
+            dispatchFrameExportWrite(
+                filename = "enc_throw.png",
+                session = session,
+                saverMutex = Mutex(),
+                ioDispatcher = Dispatchers.IO,
+                exportMeta = ExportFrameMetadata(orderIndex = 1, reservationDeferred = throwingDeferred),
+                encodeTo = { throw IOException("boom") },
+                onRecycleFrame = {},
+            )
+        } catch (e: IOException) {
+            caught = e
+        }
+        assertTrue(caught is IOException)
+
+        // 3. Allocator releases slot immediately when receiver cancelled its deferred beforehand
+        val preCancelled = CompletableDeferred<io.github.barybht.unreel.storage.FrameSlotReservation?>()
+        preCancelled.cancel()
+        val reqChan = kotlinx.coroutines.channels.Channel<SlotReservationRequest>(capacity = 2)
+        reqChan.send(SlotReservationRequest("pre_cancelled.png", 1_000L, preCancelled))
+        reqChan.close()
+        runOrderedSlotAllocator(reqChan, session)
+
+        assertEquals(listOf("enc_false.png", "enc_throw.png", "pre_cancelled.png"), released)
+    }
+
+    @Test
+    fun dispatchFrameExportWrite_injectsExifTimestampInPlaceIntoReusableBuffer() = runTest {
+        val captured = mutableListOf<ByteArray>()
+        val session = object : FrameSaveSession {
+            override val destinationDisplayName: String = "Pictures/Unreel/exif"
+            override val supportsConcurrentWrites: Boolean = true
+
+            override suspend fun writeFrame(filename: String, bytes: ByteArray): String? = null
+
+            override suspend fun writeEncodedFrame(
+                filename: String,
+                bytes: ByteArray,
+                length: Int,
+                metadata: io.github.barybht.unreel.storage.FrameWriteMetadata,
+                onUriPublished: (String) -> Unit,
+            ): StreamWriteResult {
+                captured.add(bytes.copyOf(length))
+                return StreamWriteResult(
+                    encoded = true,
+                    savedUri = "content://media/$filename",
+                    bytesWritten = length.toLong(),
+                )
+            }
+
+            override suspend fun finish(): List<String> = emptyList()
+
+            override suspend fun abort() = Unit
+        }
+
+        val pixels = IntArray(4 * 4) { 0xFF336699.toInt() }
+        val buffer = ReusableByteArrayOutputStream(initialCapacity = 64, maxRetainedCapacity = 4096)
+        val result = dispatchFrameExportWrite(
+            filename = "frame_000001.png",
+            session = session,
+            saverMutex = Mutex(),
+            ioDispatcher = Dispatchers.IO,
+            reusableBuffer = buffer,
+            exportMeta = ExportFrameMetadata(
+                orderIndex = 0,
+                captureTimeMs = 1_765_756_800_123L,
+                formatForExif = io.github.barybht.unreel.encoding.ImageFormat.PNG,
+            ),
+            encodeTo = { out ->
+                io.github.barybht.unreel.encoding.FastPngWriter.writeRgb(4, 4, out) { dst, startY, rows ->
+                    System.arraycopy(pixels, startY * 4, dst, 0, rows * 4)
+                }
+                true
+            },
+            onRecycleFrame = {},
+        )
+
+        assertTrue(result.encoded)
+        assertEquals(1, captured.size)
+        val written = captured[0]
+        // eXIf chunk type sits immediately after 8-byte sig + 25-byte IHDR + 4-byte eXIf length = offset 37
+        assertEquals("eXIf", String(written, 37, 4, Charsets.US_ASCII))
+    }
 }

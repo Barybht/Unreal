@@ -164,7 +164,8 @@ class ThumbCache(private val context: Context, private val dispatchers: Dispatch
                 val authority = "${context.packageName}.fileprovider"
                 object : FrameSaveSession {
                     override val supportsConcurrentWrites: Boolean = true
-                    private val uris = java.util.Collections.synchronizedList(mutableListOf<String>())
+                    private val nextOrderIndex = java.util.concurrent.atomic.AtomicInteger(0)
+                    private val uris = java.util.Collections.synchronizedList(mutableListOf<Pair<Int, String>>())
                     override val destinationDisplayName: String = sanitizedBaseName
 
                     override suspend fun writeFrame(filename: String, bytes: ByteArray): String =
@@ -178,6 +179,20 @@ class ThumbCache(private val context: Context, private val dispatchers: Dispatch
                         bytes: ByteArray,
                         length: Int,
                         onUriPublished: (String) -> Unit,
+                    ): StreamWriteResult = writeEncodedFrame(
+                        filename = filename,
+                        bytes = bytes,
+                        length = length,
+                        metadata = FrameWriteMetadata(),
+                        onUriPublished = onUriPublished,
+                    )
+
+                    override suspend fun writeEncodedFrame(
+                        filename: String,
+                        bytes: ByteArray,
+                        length: Int,
+                        metadata: FrameWriteMetadata,
+                        onUriPublished: (String) -> Unit,
                     ): StreamWriteResult = withContext(dispatchers.io) {
                         val file = File(shareRoot, filename)
                         try {
@@ -188,7 +203,8 @@ class ThumbCache(private val context: Context, private val dispatchers: Dispatch
                             file.delete()
                             throw e
                         }
-                        val uriStr = registerFile(file)
+                        val order = metadata.orderIndex ?: nextOrderIndex.getAndIncrement()
+                        val uriStr = registerFile(file, order)
                         onUriPublished(uriStr)
                         StreamWriteResult(
                             encoded = true,
@@ -218,7 +234,7 @@ class ThumbCache(private val context: Context, private val dispatchers: Dispatch
                                 bytesWritten = 0L,
                             )
                         }
-                        val uriStr = registerFile(file)
+                        val uriStr = registerFile(file, nextOrderIndex.getAndIncrement())
                         StreamWriteResult(
                             encoded = true,
                             savedUri = uriStr,
@@ -226,14 +242,16 @@ class ThumbCache(private val context: Context, private val dispatchers: Dispatch
                         )
                     }
 
-                    private fun registerFile(file: File): String {
+                    private fun registerFile(file: File, orderIndex: Int): String {
                         val uri: Uri = FileProvider.getUriForFile(context, authority, file)
                         val uriStr = uri.toString()
-                        uris.add(uriStr)
+                        uris.add(orderIndex to uriStr)
                         return uriStr
                     }
 
-                    override suspend fun finish(): List<String> = synchronized(uris) { uris.toList() }
+                    override suspend fun finish(): List<String> = synchronized(uris) {
+                        uris.sortedBy { it.first }.map { it.second }
+                    }
 
                     override suspend fun abort() {
                         shareRoot.deleteRecursively()

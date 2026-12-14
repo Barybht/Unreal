@@ -133,14 +133,33 @@ internal object FastPngWriter {
         compressionLevel: Int = Deflater.BEST_SPEED,
         scratch: FastPngScratch? = null,
         strategyOverride: Int? = null,
+        exifTiffPayload: ByteArray? = null,
         readArgbStrip: (dst: IntArray, startY: Int, rows: Int) -> Unit,
     ) {
         require(width > 0 && height > 0) { "PNG dimensions must be positive: ${width}x$height" }
         if (scratch != null) {
-            writeRgbWithScratch(width, height, out, compressionLevel, scratch, strategyOverride, readArgbStrip)
+            writeRgbWithScratch(
+                width,
+                height,
+                out,
+                compressionLevel,
+                scratch,
+                strategyOverride,
+                exifTiffPayload,
+                readArgbStrip,
+            )
         } else {
             FastPngScratch(compressionLevel).use { owned ->
-                writeRgbWithScratch(width, height, out, compressionLevel, owned, strategyOverride, readArgbStrip)
+                writeRgbWithScratch(
+                    width,
+                    height,
+                    out,
+                    compressionLevel,
+                    owned,
+                    strategyOverride,
+                    exifTiffPayload,
+                    readArgbStrip,
+                )
             }
         }
     }
@@ -167,9 +186,13 @@ internal object FastPngWriter {
         compressionLevel: Int,
         scratch: FastPngScratch,
         strategyOverride: Int?,
+        exifTiffPayload: ByteArray?,
         readArgbStrip: (dst: IntArray, startY: Int, rows: Int) -> Unit,
     ) {
         writeSignatureAndIhdr(out, width, height, scratch)
+        if (exifTiffPayload != null && exifTiffPayload.isNotEmpty()) {
+            out.write(ExifTimestampInjector.buildPngExifChunk(exifTiffPayload))
+        }
 
         val maxStripRows = (MAX_STRIP_PIXELS / width).coerceIn(1, height)
         val rowStride = 1 + width * RGB_BYTES_PER_PIXEL

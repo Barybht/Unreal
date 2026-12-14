@@ -15,17 +15,20 @@ class PngEncoder : ImageEncoder {
     override val usesQuality: Boolean = false
 
     override fun encode(bitmap: Bitmap, quality: Int, out: OutputStream): Boolean =
-        encodeWithScratch(bitmap, out, scratch = null)
+        encodeWithScratch(bitmap, out, scratch = null, captureTimeMs = null)
 
     override fun newSession(): EncoderSession = object : EncoderSession {
         private var scratch: FastPngScratch? = null
 
-        override fun encode(bitmap: Bitmap, quality: Int, out: OutputStream): Boolean {
+        override fun encode(bitmap: Bitmap, quality: Int, out: OutputStream): Boolean =
+            encode(bitmap, quality, out, captureTimeMs = null)
+
+        override fun encode(bitmap: Bitmap, quality: Int, out: OutputStream, captureTimeMs: Long?): Boolean {
             if (!isOpaqueArgb(bitmap)) {
                 return bitmap.compress(Bitmap.CompressFormat.PNG, QualityMapper.MAX_QUALITY, out)
             }
             val activeScratch = scratch ?: FastPngScratch().also { scratch = it }
-            return encodeWithScratch(bitmap, out, activeScratch)
+            return encodeWithScratch(bitmap, out, activeScratch, captureTimeMs)
         }
 
         override fun close() {
@@ -34,13 +37,25 @@ class PngEncoder : ImageEncoder {
         }
     }
 
-    private fun encodeWithScratch(bitmap: Bitmap, out: OutputStream, scratch: FastPngScratch?): Boolean {
+    private fun encodeWithScratch(
+        bitmap: Bitmap,
+        out: OutputStream,
+        scratch: FastPngScratch?,
+        captureTimeMs: Long?,
+    ): Boolean {
         if (!isOpaqueArgb(bitmap)) {
             return bitmap.compress(Bitmap.CompressFormat.PNG, QualityMapper.MAX_QUALITY, out)
         }
         val width = bitmap.width
         val height = bitmap.height
-        FastPngWriter.writeRgb(width = width, height = height, out = out, scratch = scratch) { dst, startY, rows ->
+        val exifPayload = captureTimeMs?.let { ExifTimestampInjector.buildTiffPayload(it) }
+        FastPngWriter.writeRgb(
+            width = width,
+            height = height,
+            out = out,
+            scratch = scratch,
+            exifTiffPayload = exifPayload,
+        ) { dst, startY, rows ->
             bitmap.getPixels(dst, 0, width, 0, startY, width, rows)
         }
         return true

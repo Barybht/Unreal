@@ -20,6 +20,22 @@ data class StreamWriteResult(
 )
 
 /**
+ * Opaque handle to a pre-allocated output slot created in frame order before encoding completes
+ * (for example, a pending MediaStore entry allocated in ascending frame order so `_ID` and
+ * `DATE_ADDED` reflect frame order even when bytes are written concurrently).
+ */
+interface FrameSlotReservation
+
+/**
+ * Optional per-frame ordering, capture timestamp, and pre-allocated slot metadata for export writes.
+ */
+data class FrameWriteMetadata(
+    val orderIndex: Int? = null,
+    val captureTimeMs: Long? = null,
+    val reservation: FrameSlotReservation? = null,
+)
+
+/**
  * Active output session created by a [FrameSaver].
  */
 interface FrameSaveSession {
@@ -32,6 +48,24 @@ interface FrameSaveSession {
      */
     val supportsConcurrentWrites: Boolean
         get() = false
+
+    /**
+     * True when the session supports pre-allocating output slots in strict frame order via
+     * [reserveFrameSlot] ahead of parallel CPU encoding and concurrent byte writes.
+     */
+    val supportsOrderedPreallocation: Boolean
+        get() = false
+
+    /**
+     * Pre-allocates an output slot in frame order (for example, inserting a pending MediaStore
+     * row). Callers should only invoke this when [supportsOrderedPreallocation] is true.
+     */
+    suspend fun reserveFrameSlot(filename: String, captureTimeMs: Long? = null): FrameSlotReservation? = null
+
+    /**
+     * Cleans up a previously reserved slot when encoding fails or export is cancelled before write.
+     */
+    suspend fun releaseFrameSlot(reservation: FrameSlotReservation) = Unit
 
     /** Writes an already-encoded image file and returns its content URI string if individual files are created. */
     suspend fun writeFrame(filename: String, bytes: ByteArray): String?
@@ -64,6 +98,18 @@ interface FrameSaveSession {
             bytesWritten = length.toLong(),
         )
     }
+
+    /**
+     * Writes pre-encoded `bytes[0 until length]` with optional [metadata] (order index, capture
+     * timestamp, and pre-allocated slot reservation). Defaults to delegating to [writeEncodedFrame].
+     */
+    suspend fun writeEncodedFrame(
+        filename: String,
+        bytes: ByteArray,
+        length: Int,
+        metadata: FrameWriteMetadata,
+        onUriPublished: (String) -> Unit = {},
+    ): StreamWriteResult = writeEncodedFrame(filename, bytes, length, onUriPublished)
 
     /**
      * Streams encoded bytes directly into the destination without materializing an intermediate

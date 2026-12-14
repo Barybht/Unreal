@@ -8,10 +8,18 @@ import io.github.barybht.unreel.core.DispatcherProvider
 import io.github.barybht.unreel.core.ExtractError
 import io.github.barybht.unreel.core.Logger
 import io.github.barybht.unreel.encoding.EncoderRegistry
+import io.github.barybht.unreel.encoding.ExifTimestampInjector
 import io.github.barybht.unreel.encoding.ImageFormat
+import io.github.barybht.unreel.storage.FrameSaveSession
 import io.github.barybht.unreel.storage.FrameSaver
+import io.github.barybht.unreel.storage.FrameSlotReservation
+import io.github.barybht.unreel.storage.FrameWriteMetadata
+import io.github.barybht.unreel.storage.StreamWriteResult
 import io.github.barybht.unreel.storage.ThumbCacheStore
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
@@ -233,9 +241,10 @@ class ExtractionPipeline(
     ): Result<SaveBatchResult> = withContext(dispatchers.io) {
         val startMs = clock.elapsedRealtimeMs()
         val total = targets.size
+        val batchBaseTimeMs = computeBatchBaseTimeMs(clock.currentTimeMillis(), total)
         val completed = AtomicInteger(0)
         val lastProgressMs = AtomicLong(0L)
-        val savedUris = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val savedUris = java.util.Collections.synchronizedList(mutableListOf<Pair<Int, String>>())
         val saverMutex = Mutex()
         val encoder = encoderRegistry.encoderFor(options.format)
         val maxWidth = options.targetMaxWidth(video)
@@ -248,7 +257,7 @@ class ExtractionPipeline(
             sourceFrameCount = video.frameCount,
         )
         val sanitizedBase = FilenameBuilder.sanitizeBaseName(video.displayName)
-        var activeSession: io.github.barybht.unreel.storage.FrameSaveSession? = null
+        var activeSession: FrameSaveSession? = null
         val perf = ExtractionPerfRecorder(logger, passName = "EXPORT_${saver::class.java.simpleName}")
         perf.logStart(video, options, plan, maxWidth, sizing.workers, sizing.channelCapacity)
         var outcome = "COMPLETED"
@@ -257,58 +266,40 @@ class ExtractionPipeline(
         try {
             val session = saver.beginSession(sanitizedBase, options.format)
             activeSession = session
+            val workerContext = ExportWorkerContext(
+                sanitizedBase = sanitizedBase,
+                options = options,
+                total = total,
+                startMs = startMs,
+                encoder = encoder,
+                session = session,
+                saverMutex = saverMutex,
+                savedUris = savedUris,
+                completed = completed,
+                lastProgressMs = lastProgressMs,
+                perf = perf,
+                onPartialUriSaved = onPartialUriSaved,
+                onProgress = onProgress,
+            )
             frameSourceFactory.open(video.uriString).use { source ->
-                coroutineScope {
-                    val channel = Channel<Frame>(
-                        capacity = sizing.channelCapacity,
-                        onUndeliveredElement = { it.recycle() },
-                    )
-                    val producer = launch(dispatchers.io) {
-                        try {
-                            var mark = perf.nowNs()
-                            source.frames(plan, maxWidth = maxWidth).collect { frame ->
-                                val decodedNs = perf.nowNs() - mark
-                                val sendStart = perf.nowNs()
-                                channel.send(frame)
-                                val sendEnd = perf.nowNs()
-                                perf.recordProducer(decodedNs, sendEnd - sendStart)
-                                mark = sendEnd
-                            }
-                        } finally {
-                            channel.close()
-                        }
-                    }
-
-                    val workerContext = ExportWorkerContext(
-                        sanitizedBase = sanitizedBase,
-                        options = options,
-                        total = total,
-                        startMs = startMs,
-                        encoder = encoder,
-                        session = session,
-                        saverMutex = saverMutex,
-                        savedUris = savedUris,
-                        completed = completed,
-                        lastProgressMs = lastProgressMs,
-                        perf = perf,
-                        onPartialUriSaved = onPartialUriSaved,
-                        onProgress = onProgress,
-                    )
-                    val workers = List(sizing.workers) {
-                        launch(dispatchers.default) {
-                            runExportWorker(channel, workerContext)
-                        }
-                    }
-
-                    producer.join()
-                    workers.joinAll()
-                }
+                runExportPipelineScope(
+                    source = source,
+                    plan = plan,
+                    maxWidth = maxWidth,
+                    sizing = sizing,
+                    batchBaseTimeMs = batchBaseTimeMs,
+                    workerContext = workerContext,
+                )
             }
 
             val finishStart = perf.nowNs()
             val finalUris = session.finish()
             finishSessionNs = perf.nowNs() - finishStart
-            val reportedUris = if (finalUris.isNotEmpty()) finalUris else synchronized(savedUris) { savedUris.toList() }
+            val reportedUris = if (finalUris.isNotEmpty()) {
+                finalUris
+            } else {
+                synchronized(savedUris) { savedUris.sortedBy { it.first }.map { it.second } }
+            }
             Result.success(
                 SaveBatchResult(
                     savedUris = reportedUris,
@@ -344,6 +335,116 @@ class ExtractionPipeline(
             )
         } finally {
             perf.logFinish(outcome, finishSessionNs)
+        }
+    }
+
+    private suspend fun runExportPipelineScope(
+        source: FrameSource,
+        plan: FramePlan,
+        maxWidth: Int?,
+        sizing: PipelineConfig,
+        batchBaseTimeMs: Long,
+        workerContext: ExportWorkerContext,
+    ) = coroutineScope {
+        val workChannel = Channel<ExportWorkItem>(
+            capacity = sizing.channelCapacity,
+            onUndeliveredElement = { item ->
+                item.frame.recycle()
+                item.reservationDeferred?.cancel()
+            },
+        )
+        val reservationChannel = if (workerContext.session.supportsOrderedPreallocation) {
+            Channel<SlotReservationRequest>(
+                capacity = sizing.channelCapacity + sizing.workers + RESERVATION_CHANNEL_HEADROOM,
+                onUndeliveredElement = { req -> req.deferred.cancel() },
+            )
+        } else {
+            null
+        }
+        val allocator = reservationChannel?.let { reqChan ->
+            launch(dispatchers.io) {
+                runOrderedSlotAllocator(reqChan, workerContext.session)
+            }
+        }
+        val producer = launch(dispatchers.io) {
+            produceExportWorkItems(
+                source = source,
+                plan = plan,
+                maxWidth = maxWidth,
+                batchBaseTimeMs = batchBaseTimeMs,
+                workerContext = workerContext,
+                reservationChannel = reservationChannel,
+                workChannel = workChannel,
+            )
+        }
+        val workers = List(sizing.workers) {
+            launch(dispatchers.default) {
+                runExportWorker(workChannel, workerContext)
+            }
+        }
+        producer.join()
+        allocator?.join()
+        workers.joinAll()
+    }
+
+    private suspend fun produceExportWorkItems(
+        source: FrameSource,
+        plan: FramePlan,
+        maxWidth: Int?,
+        batchBaseTimeMs: Long,
+        workerContext: ExportWorkerContext,
+        reservationChannel: Channel<SlotReservationRequest>?,
+        workChannel: Channel<ExportWorkItem>,
+    ) {
+        var emittedSeq = 0
+        try {
+            var mark = workerContext.perf.nowNs()
+            source.frames(plan, maxWidth = maxWidth).collect { frame ->
+                val decodedNs = workerContext.perf.nowNs() - mark
+                val seq = emittedSeq++
+                val filename = FilenameBuilder.buildFrameFilename(
+                    sanitizedBase = workerContext.sanitizedBase,
+                    frameNumberOneBased = frame.index + 1,
+                    timeUs = frame.timeUs,
+                    pattern = workerContext.options.filenamePattern,
+                    format = workerContext.options.format,
+                )
+                val captureTimeMs = batchBaseTimeMs + seq.toLong()
+                val deferred = if (reservationChannel != null) {
+                    CompletableDeferred<FrameSlotReservation?>().also { slotDeferred ->
+                        try {
+                            reservationChannel.send(SlotReservationRequest(filename, captureTimeMs, slotDeferred))
+                        } catch (e: CancellationException) {
+                            frame.recycle()
+                            slotDeferred.cancel(e)
+                            throw e
+                        }
+                    }
+                } else {
+                    null
+                }
+                val sendStart = workerContext.perf.nowNs()
+                try {
+                    workChannel.send(
+                        ExportWorkItem(
+                            frame = frame,
+                            orderIndex = seq,
+                            filename = filename,
+                            captureTimeMs = captureTimeMs,
+                            reservationDeferred = deferred,
+                        ),
+                    )
+                } catch (e: CancellationException) {
+                    deferred?.cancel(e)
+                    throw e
+                }
+                val sendEnd = workerContext.perf.nowNs()
+                workerContext.perf.recordProducer(decodedNs, sendEnd - sendStart)
+                mark = sendEnd
+            }
+        } finally {
+            reservationChannel?.close()
+            workChannel.close()
         }
     }
 
@@ -465,18 +566,18 @@ class ExtractionPipeline(
         }
     }
 
-    private suspend fun runExportWorker(channel: Channel<Frame>, ctx: ExportWorkerContext) {
+    private suspend fun runExportWorker(channel: Channel<ExportWorkItem>, ctx: ExportWorkerContext) {
         val workerBuffer = ReusableByteArrayOutputStream(
             initialCapacity = DEFAULT_SERIALIZED_ENCODE_BUFFER_BYTES,
             maxRetainedCapacity = MAX_RETAINED_EXPORT_BUFFER_BYTES,
         )
         ctx.encoder.newSession().use { encoderSession ->
             var recvMark = ctx.perf.nowNs()
-            for (frame in channel) {
+            for (item in channel) {
                 val recvWaitNs = ctx.perf.nowNs() - recvMark
                 currentCoroutineContext().ensureActive()
                 val encoded = encodeAndWriteExportFrame(
-                    frame = frame,
+                    item = item,
                     ctx = ctx,
                     encoderSession = encoderSession,
                     workerBuffer = workerBuffer,
@@ -490,8 +591,8 @@ class ExtractionPipeline(
                         startMs = ctx.startMs,
                         lastProgressMs = ctx.lastProgressMs,
                         latestPreviewPath = null,
-                        frameIndex = frame.index,
-                        frameTimeUs = frame.timeUs,
+                        frameIndex = item.frame.index,
+                        frameTimeUs = item.frame.timeUs,
                         onProgress = ctx.onProgress,
                     )
                 }
@@ -539,30 +640,30 @@ class ExtractionPipeline(
     }
 
     private suspend fun encodeAndWriteExportFrame(
-        frame: Frame,
+        item: ExportWorkItem,
         ctx: ExportWorkerContext,
         encoderSession: io.github.barybht.unreel.encoding.EncoderSession,
         workerBuffer: ReusableByteArrayOutputStream,
         recvWaitNs: Long,
     ): Boolean {
-        val filename = FilenameBuilder.buildFrameFilename(
-            sanitizedBase = ctx.sanitizedBase,
-            frameNumberOneBased = frame.index + 1,
-            timeUs = frame.timeUs,
-            pattern = ctx.options.filenamePattern,
-            format = ctx.options.format,
-        )
+        val frame = item.frame
         val result = dispatchFrameExportWrite(
-            filename = filename,
+            filename = item.filename,
             session = ctx.session,
             saverMutex = ctx.saverMutex,
             ioDispatcher = dispatchers.io,
             reusableBuffer = workerBuffer,
             nowNs = ctx.perf::nowNs,
-            encodeTo = { out -> encoderSession.encode(frame.bitmap, ctx.options.quality, out) },
+            exportMeta = ExportFrameMetadata(
+                orderIndex = item.orderIndex,
+                captureTimeMs = item.captureTimeMs,
+                formatForExif = ctx.options.format,
+                reservationDeferred = item.reservationDeferred,
+            ),
+            encodeTo = { out -> encoderSession.encode(frame.bitmap, ctx.options.quality, out, item.captureTimeMs) },
             onRecycleFrame = { frame.recycle() },
             onUriPublished = { uri ->
-                ctx.savedUris.add(uri)
+                ctx.savedUris.add(item.orderIndex to uri)
                 ctx.onPartialUriSaved(uri)
             },
         )
@@ -577,6 +678,14 @@ class ExtractionPipeline(
         )
         return true
     }
+
+    private data class ExportWorkItem(
+        val frame: Frame,
+        val orderIndex: Int,
+        val filename: String,
+        val captureTimeMs: Long,
+        val reservationDeferred: CompletableDeferred<FrameSlotReservation?>?,
+    )
 
     private data class ThumbWorkerContext(
         val batchId: String,
@@ -598,9 +707,9 @@ class ExtractionPipeline(
         val total: Int,
         val startMs: Long,
         val encoder: io.github.barybht.unreel.encoding.ImageEncoder,
-        val session: io.github.barybht.unreel.storage.FrameSaveSession,
+        val session: FrameSaveSession,
         val saverMutex: Mutex,
-        val savedUris: MutableList<String>,
+        val savedUris: MutableList<Pair<Int, String>>,
         val completed: AtomicInteger,
         val lastProgressMs: AtomicLong,
         val perf: ExtractionPerfRecorder,
@@ -619,20 +728,110 @@ class ExtractionPipeline(
         const val THUMB_ENCODE_BUFFER_BYTES = 32 * 1024
         const val MAX_RETAINED_THUMB_BUFFER_BYTES = 256 * 1024
         const val MAX_RETAINED_EXPORT_BUFFER_BYTES = 4 * 1024 * 1024
+        const val RESERVATION_CHANNEL_HEADROOM = 2
     }
 }
 
 private const val DEFAULT_SERIALIZED_ENCODE_BUFFER_BYTES = 128 * 1024
+private const val BUFFER_GROWTH_SLACK_BYTES = 256
+
+/**
+ * Computes the base epoch millisecond timestamp for an export batch of [frameCount] frames so
+ * every frame receives a strictly increasing `captureTimeMs = base + seq` that stays `<= nowEpochMs`.
+ */
+internal fun computeBatchBaseTimeMs(nowEpochMs: Long, frameCount: Int): Long =
+    (nowEpochMs - frameCount.coerceAtLeast(1).toLong()).coerceAtLeast(0L)
+
+/**
+ * Request queued in strict frame order to pre-allocate an output slot ahead of parallel encoding.
+ */
+internal data class SlotReservationRequest(
+    val filename: String,
+    val captureTimeMs: Long?,
+    val deferred: CompletableDeferred<FrameSlotReservation?>,
+)
+
+/**
+ * Optional ordering, EXIF timestamp, and slot-reservation metadata for [dispatchFrameExportWrite].
+ */
+internal data class ExportFrameMetadata(
+    val orderIndex: Int? = null,
+    val captureTimeMs: Long? = null,
+    val formatForExif: ImageFormat? = null,
+    val reservationDeferred: CompletableDeferred<FrameSlotReservation?>? = null,
+)
+
+/**
+ * Consumes [requests] strictly in frame order and pre-allocates slots on [session] without
+ * blocking the decoder or concurrent workers. Any slot whose receiver already cancelled is released
+ * immediately under [NonCancellable].
+ */
+internal suspend fun runOrderedSlotAllocator(requests: Channel<SlotReservationRequest>, session: FrameSaveSession) {
+    for (req in requests) {
+        try {
+            val slot = session.reserveFrameSlot(req.filename, req.captureTimeMs)
+            if (!req.deferred.complete(slot) && slot != null) {
+                withContext(NonCancellable) {
+                    session.releaseFrameSlot(slot)
+                }
+            }
+        } catch (e: CancellationException) {
+            req.deferred.cancel(e)
+            throw e
+        } catch (e: Exception) {
+            req.deferred.completeExceptionally(e)
+            throw e
+        }
+    }
+}
+
+/**
+ * Cancels an uncompleted reservation request or immediately releases an already-allocated slot.
+ */
+internal suspend fun cancelOrReleaseReservation(
+    deferred: CompletableDeferred<FrameSlotReservation?>?,
+    session: FrameSaveSession,
+) {
+    if (deferred == null) return
+    deferred.cancel()
+    if (deferred.isCompleted && !deferred.isCancelled) {
+        withContext(NonCancellable) {
+            val slot = runCatching { deferred.await() }.getOrNull()
+            if (slot != null) {
+                session.releaseFrameSlot(slot)
+            }
+        }
+    }
+}
 
 /**
  * Worker-private [ByteArrayOutputStream] exposing its backing array and valid byte length directly
- * so callers avoid `.toByteArray()` copies while capping retained capacity between frames.
+ * so callers avoid `.toByteArray()` copies while supporting in-place EXIF injection and capping
+ * retained capacity between frames.
  */
 internal class ReusableByteArrayOutputStream(private val initialCapacity: Int, private val maxRetainedCapacity: Int) :
-    ByteArrayOutputStream(initialCapacity) {
-    fun rawBuffer(): ByteArray = buf
+    ByteArrayOutputStream(initialCapacity),
+    ExifTimestampInjector.MutableEncodedBuffer {
+    override fun rawBuffer(): ByteArray = buf
 
-    fun length(): Int = count
+    override fun length(): Int = count
+
+    override fun insertBytesAt(offset: Int, data: ByteArray) {
+        val add = data.size
+        if (add == 0) return
+        ensureCapacityFor(count + add)
+        System.arraycopy(buf, offset, buf, offset + add, count - offset)
+        System.arraycopy(data, 0, buf, offset, add)
+        count += add
+    }
+
+    override fun appendBytes(data: ByteArray) {
+        write(data, 0, data.size)
+    }
+
+    override fun appendZeroByte() {
+        write(0)
+    }
 
     fun resetForNextFrame() {
         count = 0
@@ -640,13 +839,20 @@ internal class ReusableByteArrayOutputStream(private val initialCapacity: Int, p
             buf = ByteArray(initialCapacity)
         }
     }
+
+    private fun ensureCapacityFor(required: Int) {
+        if (buf.size >= required) return
+        val grown = maxOf(required, buf.size + (buf.size ushr 1) + BUFFER_GROWTH_SLACK_BYTES)
+        buf = buf.copyOf(grown)
+    }
 }
 
 /**
  * Pure-Kotlin export write dispatcher shared by [ExtractionPipeline] and JVM unit tests.
  *
  * Always encodes on the caller's CPU dispatcher into [reusableBuffer] (immediately recycling the
- * decoded frame before touching IO locks or writer permits), then:
+ * decoded frame before touching IO locks or writer permits, and injecting in-memory EXIF timestamps
+ * when requested), then:
  * - When [session.supportsConcurrentWrites] is true (MediaStore, ShareCache), writes concurrently
  *   without [saverMutex] so all CPU workers overlap with bounded IO writers.
  * - When [session.supportsConcurrentWrites] is false (ZIP archive), writes under [saverMutex] on
@@ -654,15 +860,16 @@ internal class ReusableByteArrayOutputStream(private val initialCapacity: Int, p
  */
 internal suspend fun dispatchFrameExportWrite(
     filename: String,
-    session: io.github.barybht.unreel.storage.FrameSaveSession,
+    session: FrameSaveSession,
     saverMutex: Mutex,
-    ioDispatcher: kotlinx.coroutines.CoroutineDispatcher,
+    ioDispatcher: CoroutineDispatcher,
     reusableBuffer: ReusableByteArrayOutputStream? = null,
     nowNs: () -> Long = { 0L },
+    exportMeta: ExportFrameMetadata = ExportFrameMetadata(),
     encodeTo: (java.io.OutputStream) -> Boolean,
     onRecycleFrame: () -> Unit,
     onUriPublished: (String) -> Unit = {},
-): io.github.barybht.unreel.storage.StreamWriteResult {
+): StreamWriteResult {
     val recycled = java.util.concurrent.atomic.AtomicBoolean(false)
     val recycleOnce = {
         if (recycled.compareAndSet(false, true)) {
@@ -677,44 +884,98 @@ internal suspend fun dispatchFrameExportWrite(
     val encStart = nowNs()
     val ok = try {
         encodeTo(buffer)
+    } catch (e: Exception) {
+        cancelOrReleaseReservation(exportMeta.reservationDeferred, session)
+        throw e
     } finally {
         recycleOnce()
     }
+    if (ok && exportMeta.captureTimeMs != null && exportMeta.formatForExif != null) {
+        ExifTimestampInjector.injectInPlace(exportMeta.formatForExif, buffer, exportMeta.captureTimeMs)
+    }
     val encNs = nowNs() - encStart
     if (!ok) {
-        return io.github.barybht.unreel.storage.StreamWriteResult(
+        cancelOrReleaseReservation(exportMeta.reservationDeferred, session)
+        return StreamWriteResult(
             encoded = false,
             savedUri = null,
             bytesWritten = 0L,
             encodeNs = encNs,
         )
     }
+    val resWaitStart = nowNs()
+    val reservation = try {
+        exportMeta.reservationDeferred?.await()
+    } catch (e: CancellationException) {
+        cancelOrReleaseReservation(exportMeta.reservationDeferred, session)
+        throw e
+    }
+    val resWaitNs = nowNs() - resWaitStart
+    val writeMeta = FrameWriteMetadata(
+        orderIndex = exportMeta.orderIndex,
+        captureTimeMs = exportMeta.captureTimeMs,
+        reservation = reservation,
+    )
+    return writeEncodedSliceToSession(
+        filename = filename,
+        buffer = buffer,
+        session = session,
+        saverMutex = saverMutex,
+        ioDispatcher = ioDispatcher,
+        nowNs = nowNs,
+        encNs = encNs,
+        resWaitNs = resWaitNs,
+        writeMeta = writeMeta,
+        onUriPublished = onUriPublished,
+    )
+}
+
+private suspend fun writeEncodedSliceToSession(
+    filename: String,
+    buffer: ReusableByteArrayOutputStream,
+    session: FrameSaveSession,
+    saverMutex: Mutex,
+    ioDispatcher: CoroutineDispatcher,
+    nowNs: () -> Long,
+    encNs: Long,
+    resWaitNs: Long,
+    writeMeta: FrameWriteMetadata,
+    onUriPublished: (String) -> Unit,
+): StreamWriteResult {
     val rawBytes = buffer.rawBuffer()
     val byteLen = buffer.length()
     return if (session.supportsConcurrentWrites) {
         val writeStart = nowNs()
-        val ioResult = session.writeEncodedFrame(filename, rawBytes, byteLen, onUriPublished)
+        val ioResult = session.writeEncodedFrame(filename, rawBytes, byteLen, writeMeta, onUriPublished)
         val hasIoTimings = ioResult.writeNs > 0L || ioResult.waitNs > 0L
         ioResult.copy(
             encodeNs = encNs,
+            waitNs = ioResult.waitNs + resWaitNs,
             writeNs = if (hasIoTimings) ioResult.writeNs else nowNs() - writeStart,
         )
     } else {
         val lockReqNs = nowNs()
         var lockWaitNs = 0L
         var writeNs = 0L
-        val ioResult = saverMutex.withLock {
-            val acquiredNs = nowNs()
-            lockWaitNs = acquiredNs - lockReqNs
-            val res = withContext(ioDispatcher) {
-                session.writeEncodedFrame(filename, rawBytes, byteLen, onUriPublished)
+        val ioResult = try {
+            saverMutex.withLock {
+                val acquiredNs = nowNs()
+                lockWaitNs = acquiredNs - lockReqNs
+                val res = withContext(ioDispatcher) {
+                    session.writeEncodedFrame(filename, rawBytes, byteLen, writeMeta, onUriPublished)
+                }
+                writeNs = nowNs() - acquiredNs
+                res
             }
-            writeNs = nowNs() - acquiredNs
-            res
+        } catch (e: CancellationException) {
+            writeMeta.reservation?.let { slot ->
+                withContext(NonCancellable) { session.releaseFrameSlot(slot) }
+            }
+            throw e
         }
         ioResult.copy(
             encodeNs = encNs,
-            waitNs = lockWaitNs,
+            waitNs = lockWaitNs + resWaitNs,
             writeNs = writeNs,
         )
     }

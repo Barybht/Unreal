@@ -12,6 +12,13 @@ import java.io.OutputStream
 interface EncoderSession : AutoCloseable {
     fun encode(bitmap: Bitmap, quality: Int, out: OutputStream): Boolean
 
+    /**
+     * Encodes [bitmap] into [out] with an optional [captureTimeMs] epoch timestamp for inline EXIF
+     * embedding when supported by the encoder. Defaults to delegating to [encode].
+     */
+    fun encode(bitmap: Bitmap, quality: Int, out: OutputStream, captureTimeMs: Long?): Boolean =
+        encode(bitmap, quality, out)
+
     override fun close() = Unit
 }
 
