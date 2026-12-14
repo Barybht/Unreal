@@ -3,6 +3,21 @@
 package io.github.barybht.unreel.storage
 
 import io.github.barybht.unreel.encoding.ImageFormat
+import java.io.ByteArrayOutputStream
+import java.io.OutputStream
+
+/**
+ * Result of streaming an encoded frame directly to a [FrameSaveSession].
+ * Timing fields are populated in debug builds for per-stage profiling and zero otherwise.
+ */
+data class StreamWriteResult(
+    val encoded: Boolean,
+    val savedUri: String?,
+    val bytesWritten: Long,
+    val encodeNs: Long = 0L,
+    val waitNs: Long = 0L,
+    val writeNs: Long = 0L,
+)
 
 /**
  * Active output session created by a [FrameSaver].
@@ -10,14 +25,45 @@ import io.github.barybht.unreel.encoding.ImageFormat
 interface FrameSaveSession {
     val destinationDisplayName: String
 
+    /**
+     * True when [writeFrame] and [writeFrameStream] may be called concurrently from multiple workers
+     * without an external mutex (for example, individual MediaStore entries or share-cache files).
+     * Single-stream destinations such as ZIP archives return false.
+     */
+    val supportsConcurrentWrites: Boolean
+        get() = false
+
     /** Writes an already-encoded image file and returns its content URI string if individual files are created. */
     suspend fun writeFrame(filename: String, bytes: ByteArray): String?
+
+    /**
+     * Streams encoded bytes directly into the destination without materializing an intermediate
+     * [ByteArray]. Implementations default to buffering and delegating to [writeFrame].
+     */
+    suspend fun writeFrameStream(filename: String, encodeTo: (OutputStream) -> Boolean): StreamWriteResult {
+        val buffer = ByteArrayOutputStream(DEFAULT_STREAM_BUFFER_BYTES)
+        val ok = encodeTo(buffer)
+        if (!ok) {
+            return StreamWriteResult(encoded = false, savedUri = null, bytesWritten = 0L)
+        }
+        val bytes = buffer.toByteArray()
+        val uri = writeFrame(filename, bytes)
+        return StreamWriteResult(
+            encoded = true,
+            savedUri = uri,
+            bytesWritten = bytes.size.toLong(),
+        )
+    }
 
     /** Finalizes the output (e.g. clears IS_PENDING on ZIP) and returns the saved content URI(s). */
     suspend fun finish(): List<String>
 
     /** Cleans up any unfinished pending entry on error or cancellation. */
     suspend fun abort()
+
+    companion object {
+        private const val DEFAULT_STREAM_BUFFER_BYTES = 128 * 1024
+    }
 }
 
 /**

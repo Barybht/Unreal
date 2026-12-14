@@ -131,19 +131,54 @@ class ThumbCache(private val context: Context, private val dispatchers: Dispatch
                 shareRoot.mkdirs()
                 val authority = "${context.packageName}.fileprovider"
                 object : FrameSaveSession {
-                    private val uris = mutableListOf<String>()
+                    override val supportsConcurrentWrites: Boolean = true
+                    private val uris = java.util.Collections.synchronizedList(mutableListOf<String>())
                     override val destinationDisplayName: String = sanitizedBaseName
 
-                    override suspend fun writeFrame(filename: String, bytes: ByteArray): String {
+                    override suspend fun writeFrame(filename: String, bytes: ByteArray): String =
+                        withContext(dispatchers.io) {
+                            val file = File(shareRoot, filename)
+                            file.writeBytes(bytes)
+                            registerFile(file)
+                        }
+
+                    override suspend fun writeFrameStream(
+                        filename: String,
+                        encodeTo: (java.io.OutputStream) -> Boolean,
+                    ): StreamWriteResult = withContext(dispatchers.io) {
                         val file = File(shareRoot, filename)
-                        file.writeBytes(bytes)
+                        val encoded = try {
+                            file.outputStream().buffered(SHARE_STREAM_BUFFER_BYTES).use { out ->
+                                encodeTo(out)
+                            }
+                        } catch (e: Exception) {
+                            file.delete()
+                            throw e
+                        }
+                        if (!encoded) {
+                            file.delete()
+                            return@withContext StreamWriteResult(
+                                encoded = false,
+                                savedUri = null,
+                                bytesWritten = 0L,
+                            )
+                        }
+                        val uriStr = registerFile(file)
+                        StreamWriteResult(
+                            encoded = true,
+                            savedUri = uriStr,
+                            bytesWritten = file.length(),
+                        )
+                    }
+
+                    private fun registerFile(file: File): String {
                         val uri: Uri = FileProvider.getUriForFile(context, authority, file)
                         val uriStr = uri.toString()
                         uris.add(uriStr)
                         return uriStr
                     }
 
-                    override suspend fun finish(): List<String> = uris.toList()
+                    override suspend fun finish(): List<String> = synchronized(uris) { uris.toList() }
 
                     override suspend fun abort() {
                         shareRoot.deleteRecursively()
@@ -162,6 +197,7 @@ class ThumbCache(private val context: Context, private val dispatchers: Dispatch
         const val SHARE_DIR = "share"
         const val CACHE_SIZE_KB = 32 * 1024
         const val BYTES_PER_KB = 1024
+        const val SHARE_STREAM_BUFFER_BYTES = 64 * 1024
         val SAFE_ID_REGEX = Regex("""[^A-Za-z0-9_-]""")
     }
 }
