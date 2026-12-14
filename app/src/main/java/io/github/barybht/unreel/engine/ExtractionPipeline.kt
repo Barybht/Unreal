@@ -23,6 +23,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Metadata for a single browsable extracted frame backed by a cached thumbnail on disk.
@@ -117,16 +118,24 @@ class ExtractionPipeline(
         val collected = ArrayList<ExtractedFrameItem>(total)
         val jpegEncoder = encoderRegistry.encoderFor(ImageFormat.JPEG)
         val targetByIndex = plan.targets.associateBy { it.index }
+        val thumbDims = MediaCodecSelector.computeOutputDimensions(
+            rawWidth = video.width,
+            rawHeight = video.height,
+            rotationDegrees = video.rotationDegrees,
+            maxEdgePx = THUMB_MAX_WIDTH_PX,
+        )
+        val sizing = PipelineSizing.calculate(thumbDims.outputWidth, thumbDims.outputHeight)
+        val lastProgressMs = AtomicLong(0L)
         val perf = ExtractionPerfRecorder(logger, passName = "THUMBNAILS")
-        perf.logStart(video, options, plan, THUMB_MAX_WIDTH_PX, ENCODER_WORKERS, CHANNEL_CAPACITY)
+        perf.logStart(video, options, plan, THUMB_MAX_WIDTH_PX, sizing.workers, sizing.channelCapacity)
         var outcome = "COMPLETED"
 
         try {
             frameSourceFactory.open(video.uriString).use { source ->
                 coroutineScope {
                     val channel = Channel<Frame>(
-                        capacity = CHANNEL_CAPACITY,
-                        onUndeliveredElement = { it.bitmap.recycle() },
+                        capacity = sizing.channelCapacity,
+                        onUndeliveredElement = { it.recycle() },
                     )
                     val producer = launch(dispatchers.io) {
                         try {
@@ -144,7 +153,7 @@ class ExtractionPipeline(
                         }
                     }
 
-                    val workers = List(ENCODER_WORKERS) {
+                    val workers = List(sizing.workers) {
                         launch(dispatchers.default) {
                             var recvMark = perf.nowNs()
                             for (frame in channel) {
@@ -162,18 +171,15 @@ class ExtractionPipeline(
                                     )
                                     itemsMutex.withLock { collected.add(item) }
                                     val done = completed.incrementAndGet()
-                                    val elapsed = (clock.elapsedRealtimeMs() - startMs).coerceAtLeast(0L)
-                                    val eta = SizeEstimator.estimateEtaMs(elapsed, done, total)
-                                    onProgress(
-                                        ExtractionProgress(
-                                            done = done,
-                                            total = total,
-                                            elapsedMs = elapsed,
-                                            etaMs = eta,
-                                            latestPreviewPath = thumbFile.absolutePath,
-                                            latestFrameIndex = frame.index,
-                                            latestFrameTimeUs = frame.timeUs,
-                                        ),
+                                    emitProgressIfDue(
+                                        done = done,
+                                        total = total,
+                                        startMs = startMs,
+                                        lastProgressMs = lastProgressMs,
+                                        latestPreviewPath = thumbFile.absolutePath,
+                                        frameIndex = frame.index,
+                                        frameTimeUs = frame.timeUs,
+                                        onProgress = onProgress,
                                     )
                                 }
                                 recvMark = perf.nowNs()
@@ -242,10 +248,13 @@ class ExtractionPipeline(
         val startMs = clock.elapsedRealtimeMs()
         val total = targets.size
         val completed = AtomicInteger(0)
+        val lastProgressMs = AtomicLong(0L)
         val savedUris = mutableListOf<String>()
         val saverMutex = Mutex()
         val encoder = encoderRegistry.encoderFor(options.format)
         val maxWidth = options.targetMaxWidth(video)
+        val (outWidth, outHeight) = options.targetOutputDimensions(video)
+        val sizing = PipelineSizing.calculate(outWidth, outHeight)
         val plan = FramePlan(
             targets = targets,
             useIndexLookup = useIndexLookup,
@@ -255,7 +264,7 @@ class ExtractionPipeline(
         val sanitizedBase = FilenameBuilder.sanitizeBaseName(video.displayName)
         var activeSession: io.github.barybht.unreel.storage.FrameSaveSession? = null
         val perf = ExtractionPerfRecorder(logger, passName = "EXPORT_${saver::class.java.simpleName}")
-        perf.logStart(video, options, plan, maxWidth, ENCODER_WORKERS, CHANNEL_CAPACITY)
+        perf.logStart(video, options, plan, maxWidth, sizing.workers, sizing.channelCapacity)
         var outcome = "COMPLETED"
         var finishSessionNs = 0L
 
@@ -265,8 +274,8 @@ class ExtractionPipeline(
             frameSourceFactory.open(video.uriString).use { source ->
                 coroutineScope {
                     val channel = Channel<Frame>(
-                        capacity = CHANNEL_CAPACITY,
-                        onUndeliveredElement = { it.bitmap.recycle() },
+                        capacity = sizing.channelCapacity,
+                        onUndeliveredElement = { it.recycle() },
                     )
                     val producer = launch(dispatchers.io) {
                         try {
@@ -284,7 +293,7 @@ class ExtractionPipeline(
                         }
                     }
 
-                    val workers = List(ENCODER_WORKERS) {
+                    val workers = List(sizing.workers) {
                         launch(dispatchers.default) {
                             var recvMark = perf.nowNs()
                             for (frame in channel) {
@@ -306,18 +315,15 @@ class ExtractionPipeline(
                                         onPartialUriSaved(uri)
                                     }
                                     val done = completed.incrementAndGet()
-                                    val elapsed = (clock.elapsedRealtimeMs() - startMs).coerceAtLeast(0L)
-                                    val eta = SizeEstimator.estimateEtaMs(elapsed, done, total)
-                                    onProgress(
-                                        ExtractionProgress(
-                                            done = done,
-                                            total = total,
-                                            elapsedMs = elapsed,
-                                            etaMs = eta,
-                                            latestPreviewPath = null,
-                                            latestFrameIndex = frame.index,
-                                            latestFrameTimeUs = frame.timeUs,
-                                        ),
+                                    emitProgressIfDue(
+                                        done = done,
+                                        total = total,
+                                        startMs = startMs,
+                                        lastProgressMs = lastProgressMs,
+                                        latestPreviewPath = null,
+                                        frameIndex = frame.index,
+                                        frameTimeUs = frame.timeUs,
+                                        onProgress = onProgress,
                                     )
                                 }
                                 recvMark = perf.nowNs()
@@ -398,7 +404,7 @@ class ExtractionPipeline(
                         if (decoded == null) {
                             decoded = frame.bitmap
                         } else {
-                            frame.bitmap.recycle()
+                            frame.recycle()
                         }
                     }
                     decoded ?: source.decodeSingleFrame(item.timeUs, maxWidth = null)
@@ -417,6 +423,39 @@ class ExtractionPipeline(
         }
     }
 
+    private fun emitProgressIfDue(
+        done: Int,
+        total: Int,
+        startMs: Long,
+        lastProgressMs: AtomicLong,
+        latestPreviewPath: String?,
+        frameIndex: Int,
+        frameTimeUs: Long,
+        onProgress: (ExtractionProgress) -> Unit,
+    ) {
+        val now = clock.elapsedRealtimeMs()
+        val prev = lastProgressMs.get()
+        val isBoundary = done == 1 || done >= total
+        if (!isBoundary && prev != 0L && now - prev < PROGRESS_THROTTLE_MS) return
+        if (!isBoundary && !lastProgressMs.compareAndSet(prev, now)) return
+        if (isBoundary) {
+            lastProgressMs.set(now)
+        }
+        val elapsed = (now - startMs).coerceAtLeast(0L)
+        val eta = SizeEstimator.estimateEtaMs(elapsed, done, total)
+        onProgress(
+            ExtractionProgress(
+                done = done,
+                total = total,
+                elapsedMs = elapsed,
+                etaMs = eta,
+                latestPreviewPath = latestPreviewPath,
+                latestFrameIndex = frameIndex,
+                latestFrameTimeUs = frameTimeUs,
+            ),
+        )
+    }
+
     private fun encodeThumbFrame(
         frame: Frame,
         thumbFile: java.io.File,
@@ -433,7 +472,7 @@ class ExtractionPipeline(
                 jpegEncoder.encode(frame.bitmap, THUMB_JPEG_QUALITY, stream)
             }
         } finally {
-            frame.bitmap.recycle()
+            frame.recycle()
         }
         val timed = timedOut
         if (timed != null) {
@@ -465,7 +504,7 @@ class ExtractionPipeline(
         val encodedBytes = try {
             encodeToBytes(frame.bitmap, options.quality, encoder)
         } finally {
-            frame.bitmap.recycle()
+            frame.recycle()
         }
         val encNs = perf.nowNs() - encStart
         if (encodedBytes == null) {
@@ -513,11 +552,10 @@ class ExtractionPipeline(
 
     private companion object {
         const val TAG = "ExtractionPipeline"
-        const val CHANNEL_CAPACITY = 6
-        const val ENCODER_WORKERS = 2
         const val THUMB_MAX_WIDTH_PX = 512
         const val THUMB_JPEG_QUALITY = 85
         const val MAX_VIEWER_DIMENSION_PX = 2560
+        const val PROGRESS_THROTTLE_MS = 100L
         const val MICROS_PER_MILLI = 1_000L
         const val SAMPLE_BUFFER_BYTES = 64 * 1024
         const val DEFAULT_ENCODE_BUFFER_BYTES = 128 * 1024

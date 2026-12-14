@@ -94,6 +94,8 @@ class SessionViewModel(
 
     private val viewerCacheLock = Any()
     private val viewerFrameCache = LinkedHashMap<String, Bitmap>(MAX_VIEWER_CACHE_ENTRIES + 1, 0.75f, true)
+    private val partialUrisLock = Any()
+    private val activePartialSavedUris = mutableListOf<String>()
 
     private var activeJob: Job? = null
     private var estimateJob: Job? = null
@@ -345,17 +347,28 @@ class SessionViewModel(
 
     fun onCancelExtraction() {
         val current = mutableState.value as? SessionState.Extracting ?: return
-        dispatch(SessionEvent.CancelRequested)
         activeJob?.cancel()
+        val partials = synchronized(partialUrisLock) {
+            (current.partialSavedUris + activePartialSavedUris).distinct()
+        }
+        if (partials.isNotEmpty() && current.kind == ExtractionKind.SAVE_GALLERY) {
+            dispatch(SessionEvent.PartialUrisSnapshotted(partials))
+        }
+        dispatch(SessionEvent.CancelRequested)
         foregroundWorkController.stopExtractionNotification()
-        if (current.kind != ExtractionKind.SAVE_GALLERY || current.partialSavedUris.isEmpty()) {
+        if (current.kind != ExtractionKind.SAVE_GALLERY || partials.isEmpty()) {
+            synchronized(partialUrisLock) { activePartialSavedUris.clear() }
             dispatch(SessionEvent.CancelCompleted)
         }
     }
 
     fun onResolvePartialCancel(deletePartial: Boolean) {
         val current = mutableState.value as? SessionState.Extracting ?: return
-        val uris = current.partialSavedUris
+        val uris = synchronized(partialUrisLock) {
+            val combined = (current.partialSavedUris + activePartialSavedUris).distinct()
+            activePartialSavedUris.clear()
+            combined
+        }
         if (deletePartial && uris.isNotEmpty()) {
             viewModelScope.launch(dispatchers.main) {
                 mediaStoreSaver.deleteBatch(uris)
@@ -494,6 +507,7 @@ class SessionViewModel(
     ) {
         activeJob?.cancel()
         estimateJob?.cancel()
+        synchronized(partialUrisLock) { activePartialSavedUris.clear() }
         val existingThumbs = (mutableState.value as? SessionState.Results)
             ?.batch
             ?.items
@@ -510,7 +524,9 @@ class SessionViewModel(
                     targets = targets,
                     useIndexLookup = useIndexLookup,
                     saver = saver,
-                    onPartialUriSaved = { uri -> dispatch(SessionEvent.PartialUriRecorded(uri)) },
+                    onPartialUriSaved = { uri ->
+                        synchronized(partialUrisLock) { activePartialSavedUris.add(uri) }
+                    },
                 ) { progress ->
                     val previewPath = progress.latestPreviewPath
                         ?: progress.latestFrameIndex?.let { existingThumbs[it] }
@@ -529,6 +545,7 @@ class SessionViewModel(
                 }
 
                 result.onSuccess { saveResult ->
+                    synchronized(partialUrisLock) { activePartialSavedUris.clear() }
                     dispatch(SessionEvent.SaveCompleted(saveResult.savedUris))
                     emitExportCompleteEffect(
                         kind,
@@ -538,15 +555,18 @@ class SessionViewModel(
                         options.format,
                     )
                 }.onFailure { throwable ->
+                    synchronized(partialUrisLock) { activePartialSavedUris.clear() }
                     crashRecorder.recordUncaughtCrash(throwable)
                     onError(extractErrorFrom(throwable))
                 }
             } catch (_: CancellationException) {
                 val current = mutableState.value
                 if (current is SessionState.Extracting && !current.showCancelPartialDialog) {
+                    synchronized(partialUrisLock) { activePartialSavedUris.clear() }
                     dispatch(SessionEvent.CancelCompleted)
                 }
             } catch (e: Exception) {
+                synchronized(partialUrisLock) { activePartialSavedUris.clear() }
                 crashRecorder.recordUncaughtCrash(e)
                 onError(extractErrorFrom(e))
             } finally {

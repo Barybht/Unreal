@@ -116,6 +116,8 @@ sealed interface SessionEvent {
 
     data class PartialUriRecorded(val uriString: String) : Extraction
 
+    data class PartialUrisSnapshotted(val uris: List<String>) : Extraction
+
     data object CancelRequested : Extraction
 
     data object CancelCompleted : Extraction
@@ -250,24 +252,13 @@ private fun SessionState.reduceSampleMeasured(event: SessionEvent.SampleMeasured
 private fun SessionState.reduceExtractionEvent(event: SessionEvent.Extraction): SessionState = when (event) {
     is SessionEvent.ExtractionStarted -> startExtraction(event)
 
-    is SessionEvent.ExtractionProgressed ->
-        if (this is SessionState.Extracting) {
-            val hasNewPreview = event.latestPreviewPath != null
-            copy(
-                done = event.done,
-                total = event.total,
-                elapsedMs = event.elapsedMs,
-                etaMs = event.etaMs,
-                latestPreviewPath = event.latestPreviewPath ?: latestPreviewPath,
-                latestFrameIndex = if (hasNewPreview) event.latestFrameIndex else latestFrameIndex,
-                latestFrameTimeUs = if (hasNewPreview) event.latestFrameTimeUs else latestFrameTimeUs,
-            )
-        } else {
-            this
-        }
+    is SessionEvent.ExtractionProgressed -> reduceExtractionProgressed(event)
 
     is SessionEvent.PartialUriRecorded ->
         if (this is SessionState.Extracting) copy(partialSavedUris = partialSavedUris + event.uriString) else this
+
+    is SessionEvent.PartialUrisSnapshotted ->
+        if (this is SessionState.Extracting) copy(partialSavedUris = event.uris) else this
 
     SessionEvent.CancelRequested ->
         if (this is SessionState.Extracting) {
@@ -287,6 +278,20 @@ private fun SessionState.reduceExtractionEvent(event: SessionEvent.Extraction): 
         is SessionState.Results -> copy(lastSavedBatchUris = event.savedUris)
         else -> this
     }
+}
+
+private fun SessionState.reduceExtractionProgressed(event: SessionEvent.ExtractionProgressed): SessionState {
+    if (this !is SessionState.Extracting) return this
+    val hasNewPreview = event.latestPreviewPath != null
+    return copy(
+        done = event.done,
+        total = event.total,
+        elapsedMs = event.elapsedMs,
+        etaMs = event.etaMs,
+        latestPreviewPath = event.latestPreviewPath ?: latestPreviewPath,
+        latestFrameIndex = if (hasNewPreview) event.latestFrameIndex else latestFrameIndex,
+        latestFrameTimeUs = if (hasNewPreview) event.latestFrameTimeUs else latestFrameTimeUs,
+    )
 }
 
 private fun SessionState.startExtraction(event: SessionEvent.ExtractionStarted): SessionState = when (this) {

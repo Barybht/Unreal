@@ -43,7 +43,7 @@ class MediaCodecFrameSource(private val context: Context, private val uriString:
                     try {
                         send(frame)
                     } catch (e: CancellationException) {
-                        frame.bitmap.recycle()
+                        frame.recycle()
                         throw e
                     }
                 }
@@ -63,7 +63,7 @@ class MediaCodecFrameSource(private val context: Context, private val uriString:
             if (result == null) {
                 result = frame.bitmap
             } else {
-                frame.bitmap.recycle()
+                frame.recycle()
             }
         }
         return result
@@ -77,6 +77,7 @@ class MediaCodecFrameSource(private val context: Context, private val uriString:
         val defaultEndUs = targets.last().timeUs.coerceAtLeast(defaultStartUs)
         val matchState = MatchLoopState(targets)
         var renderer: EglFrameRenderer? = null
+        var bitmapPool: BoundedResourcePool<Bitmap>? = null
         var glConvertTotalNs = 0L
         var glConvertCount = 0
 
@@ -91,6 +92,12 @@ class MediaCodecFrameSource(private val context: Context, private val uriString:
                         rawHeight = track.rawHeight,
                         rotationDegrees = track.rotationDegrees,
                         maxEdgePx = maxWidth,
+                    )
+                    val sizing = PipelineSizing.calculate(dims.outputWidth, dims.outputHeight)
+                    bitmapPool = BitmapPoolFactory.create(
+                        width = dims.outputWidth,
+                        height = dims.outputHeight,
+                        maxSize = sizing.bitmapPoolSize,
                     )
                     val created = EglFrameRenderer(
                         outputWidth = dims.outputWidth,
@@ -122,14 +129,19 @@ class MediaCodecFrameSource(private val context: Context, private val uriString:
                 shouldRender = { _, ptsUs -> matchState.shouldRender(ptsUs) },
                 onRenderFrame = { codec, outputIndex, _, ptsUs ->
                     val activeRenderer = renderer ?: throw IOException("GL renderer not initialized")
+                    val activePool = bitmapPool
                     val t0 = if (BuildConfig.DEBUG) System.nanoTime() else 0L
                     codec.releaseOutputBuffer(outputIndex, true)
-                    val primaryBitmap = activeRenderer.awaitAndReadBitmap()
+                    val primaryBitmap = if (activePool != null) {
+                        activeRenderer.awaitAndReadBitmap { _, _ -> activePool.acquire() }
+                    } else {
+                        activeRenderer.awaitAndReadBitmap()
+                    }
                     if (BuildConfig.DEBUG) {
                         glConvertTotalNs += System.nanoTime() - t0
                         glConvertCount++
                     }
-                    dispatchRenderedFrame(matchState, primaryBitmap, ptsUs, emitFrame)
+                    dispatchRenderedFrame(matchState, primaryBitmap, activePool, ptsUs, emitFrame)
                 },
                 extraStatsSuffix = {
                     if (glConvertCount == 0) {
@@ -146,29 +158,31 @@ class MediaCodecFrameSource(private val context: Context, private val uriString:
             )
         } finally {
             runCatching { renderer?.close() }
+            runCatching { bitmapPool?.close() }
         }
     }
 
     private suspend fun dispatchRenderedFrame(
         state: MatchLoopState,
         primaryBitmap: Bitmap,
+        bitmapPool: BoundedResourcePool<Bitmap>?,
         ptsUs: Long,
         emitFrame: suspend (Frame) -> Unit,
     ): Boolean {
         val decision = state.consume(ptsUs)
         return when (decision) {
             is FrameMatchDecision.Render -> {
-                emitMatchedTargets(primaryBitmap, decision.targets, emitFrame)
+                emitMatchedTargets(primaryBitmap, bitmapPool, decision.targets, emitFrame)
                 decision.hasMore
             }
 
             FrameMatchDecision.Skip -> {
-                primaryBitmap.recycle()
+                releaseBitmap(primaryBitmap, bitmapPool)
                 !state.isFinished()
             }
 
             FrameMatchDecision.Stop -> {
-                primaryBitmap.recycle()
+                releaseBitmap(primaryBitmap, bitmapPool)
                 false
             }
         }
@@ -176,10 +190,11 @@ class MediaCodecFrameSource(private val context: Context, private val uriString:
 
     private suspend fun emitMatchedTargets(
         primaryBitmap: Bitmap,
+        bitmapPool: BoundedResourcePool<Bitmap>?,
         matchedTargets: List<FrameTarget>,
         emitFrame: suspend (Frame) -> Unit,
     ) {
-        val framesToSend = buildFramesToSend(primaryBitmap, matchedTargets)
+        val framesToSend = buildFramesToSend(primaryBitmap, bitmapPool, matchedTargets)
         var sentCount = 0
         try {
             for (frame in framesToSend) {
@@ -188,19 +203,29 @@ class MediaCodecFrameSource(private val context: Context, private val uriString:
             }
         } catch (e: CancellationException) {
             for (i in sentCount until framesToSend.size) {
-                if (!framesToSend[i].bitmap.isRecycled) {
-                    framesToSend[i].bitmap.recycle()
-                }
+                framesToSend[i].recycle()
             }
             throw e
         }
     }
 
-    private fun buildFramesToSend(primaryBitmap: Bitmap, matchedTargets: List<FrameTarget>): List<Frame> {
+    private fun buildFramesToSend(
+        primaryBitmap: Bitmap,
+        bitmapPool: BoundedResourcePool<Bitmap>?,
+        matchedTargets: List<FrameTarget>,
+    ): List<Frame> {
         // Prepare any duplicate copies before sending primaryBitmap so workers cannot recycle it early.
         val framesToSend = ArrayList<Frame>(matchedTargets.size)
+        val primaryRecycle: (() -> Unit)? = bitmapPool?.let { pool -> { pool.release(primaryBitmap) } }
         try {
-            framesToSend.add(Frame(matchedTargets[0].index, matchedTargets[0].timeUs, primaryBitmap))
+            framesToSend.add(
+                Frame(
+                    index = matchedTargets[0].index,
+                    timeUs = matchedTargets[0].timeUs,
+                    bitmap = primaryBitmap,
+                    onRecycle = primaryRecycle,
+                ),
+            )
             for (i in 1 until matchedTargets.size) {
                 val copy = primaryBitmap.copy(Bitmap.Config.ARGB_8888, false)
                     ?: throw OutOfMemoryExtractionException(OutOfMemoryError("Failed to copy frame bitmap"))
@@ -209,8 +234,16 @@ class MediaCodecFrameSource(private val context: Context, private val uriString:
             }
             return framesToSend
         } catch (e: Exception) {
-            framesToSend.forEach { it.bitmap.recycle() }
+            framesToSend.forEach { it.recycle() }
             throw e
+        }
+    }
+
+    private fun releaseBitmap(bitmap: Bitmap, bitmapPool: BoundedResourcePool<Bitmap>?) {
+        if (bitmapPool != null) {
+            bitmapPool.release(bitmap)
+        } else if (!bitmap.isRecycled) {
+            bitmap.recycle()
         }
     }
 

@@ -7,9 +7,18 @@ import kotlinx.coroutines.flow.Flow
 
 /**
  * A decoded video frame emitted by a [FrameSource].
- * Callers must recycle [bitmap] once encoded or copied to avoid memory pressure.
+ * Callers must call [recycle] once encoded or copied to return pooled bitmaps or free memory.
  */
-data class Frame(val index: Int, val timeUs: Long, val bitmap: Bitmap)
+data class Frame(val index: Int, val timeUs: Long, val bitmap: Bitmap, val onRecycle: (() -> Unit)? = null) {
+    fun recycle() {
+        val callback = onRecycle
+        if (callback != null) {
+            callback()
+        } else if (!bitmap.isRecycled) {
+            bitmap.recycle()
+        }
+    }
+}
 
 /**
  * Abstraction over Android video frame decoding engines (Retriever v1, Codec v1.1, etc.).
