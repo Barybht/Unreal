@@ -16,19 +16,28 @@ import android.os.HandlerThread
 import android.view.Surface
 import androidx.core.graphics.createBitmap
 import io.github.barybht.unreel.BuildConfig
+import io.github.barybht.unreel.core.Logger
+import io.github.barybht.unreel.core.PerfLogStore
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
+import java.util.Locale
+import kotlin.math.abs
 
 /**
- * Pure quad vertex + texture-coordinate lookup for rendering rotated video frames top-down
- * into an offscreen OpenGL pbuffer so [GLES20.glReadPixels] matches [Bitmap.copyPixelsFromBuffer]
- * with zero CPU row flipping or CPU rotation.
+ * Pure quad vertex, texture-coordinate, and SurfaceTexture matrix helpers for rendering rotated
+ * video frames top-down into an offscreen OpenGL pbuffer so [GLES20.glReadPixels] matches
+ * [Bitmap.copyPixelsFromBuffer] with exact texel alignment and zero CPU flipping or rotation.
  */
 internal object EglQuadGeometry {
     const val FLOATS_PER_VERTEX = 4
     const val VERTEX_COUNT = 4
+    private const val MATRIX_ELEMENTS = 16
+    private const val AXIS_EPS = 1e-5f
+    private const val MARGIN_EPS = 1e-6f
+    private const val RATIO_TOLERANCE = 0.05f
+    private const val MAX_VALID_SCALE = 1.001f
 
     /**
      * Returns interleaved `(x, y, u, v)` triangle-strip vertices for screen corners
@@ -67,6 +76,66 @@ internal object EglQuadGeometry {
                 1f, 1f, 1f, 0f,
             )
         }
+
+    /**
+     * Compensates for Android `GLConsumer::computeTransformMatrix`'s 1-texel (or 0.5-texel)
+     * bilinear crop inset when the decoded buffer is padded beyond `[rawWidth] x [rawHeight]`.
+     *
+     * Without this, a 100%-scale export of padded frames (e.g. `1348x1078` in `1360x1088` or
+     * `1080x1920` in `1088x1920`) stretches `dim - 2` texels across `dim` pixels and blurs
+     * interior pixels with a half-texel shift. Outer pixel centers remain 0.5 texels inside the
+     * visible crop, so zero padding bleed occurs.
+     */
+    fun unshrinkSurfaceTransformMatrix(stMatrix: FloatArray, rawWidth: Int, rawHeight: Int): Boolean {
+        if (stMatrix.size < MATRIX_ELEMENTS || rawWidth <= 2 || rawHeight <= 2) return false
+        if (abs(stMatrix[1]) > AXIS_EPS || abs(stMatrix[4]) > AXIS_EPS) return false
+
+        var modified = false
+        unshrinkAxis(stMatrix[0], stMatrix[12], rawWidth)?.let { (newScale, newOffset) ->
+            stMatrix[0] = newScale
+            stMatrix[12] = newOffset
+            modified = true
+        }
+        unshrinkAxis(stMatrix[5], stMatrix[13], rawHeight)?.let { (newScale, newOffset) ->
+            stMatrix[5] = newScale
+            stMatrix[13] = newOffset
+            modified = true
+        }
+        return modified
+    }
+
+    private fun unshrinkAxis(scale: Float, offset: Float, dim: Int): Pair<Float, Float>? = if (scale > 0f) {
+        unshrinkPositiveAxis(scale, offset, dim)
+    } else if (scale < 0f) {
+        unshrinkFlippedAxis(scale, offset, dim)
+    } else {
+        null
+    }
+
+    private fun unshrinkPositiveAxis(scale: Float, offset: Float, dim: Int): Pair<Float, Float>? {
+        if (offset <= MARGIN_EPS) return null
+        if (!matchesShrinkRatio(scale / offset, dim)) return null
+        val expanded = scale + 2f * offset
+        if (expanded > MAX_VALID_SCALE) return null
+        return expanded.coerceAtMost(1f) to 0f
+    }
+
+    private fun unshrinkFlippedAxis(scale: Float, offset: Float, dim: Int): Pair<Float, Float>? {
+        val topMargin = offset + scale
+        if (topMargin <= MARGIN_EPS) return null
+        if (!matchesShrinkRatio((-scale) / topMargin, dim)) return null
+        val expanded = (-scale) + 2f * topMargin
+        if (expanded > MAX_VALID_SCALE) return null
+        val clamped = expanded.coerceAtMost(1f)
+        return (-clamped) to clamped
+    }
+
+    private fun matchesShrinkRatio(ratio: Float, dim: Int): Boolean {
+        val oneTexelExpected = (dim - 2).toFloat()
+        val halfTexelExpected = 2f * (dim - 1).toFloat()
+        return abs(ratio - oneTexelExpected) < RATIO_TOLERANCE ||
+            abs(ratio - halfTexelExpected) < RATIO_TOLERANCE
+    }
 }
 
 /**
@@ -74,9 +143,29 @@ internal object EglQuadGeometry {
  * (`GL_TEXTURE_EXTERNAL_OES`) directly into rotated, scaled, upright `ARGB_8888` [Bitmap]s
  * in a single GPU draw pass + `glReadPixels`.
  *
+ * Uses `highp` texture coordinates (avoiding FP16 quantization on Adreno GPUs), compensates for
+ * `SurfaceTexture`'s 1-texel crop shrink at 1:1 scale, and enables 4-tap supersampling when
+ * downscaling strongly (<= 55% of source resolution).
+ *
  * Must be created, used, and [close]d on the same single thread to preserve EGL context affinity.
  */
-internal class EglFrameRenderer(val outputWidth: Int, val outputHeight: Int, rotationDegrees: Int) : AutoCloseable {
+internal class EglFrameRenderer(
+    val outputWidth: Int,
+    val outputHeight: Int,
+    rotationDegrees: Int,
+    private val rawWidth: Int = outputWidth,
+    private val rawHeight: Int = outputHeight,
+    private val logger: Logger? = null,
+) : AutoCloseable {
+    private val normalizedRotation = MediaCodecSelector.normalizeRotation(rotationDegrees)
+    private val quarterTurn = normalizedRotation == 90 || normalizedRotation == 270
+    private val rotatedWidth = if (quarterTurn) rawHeight else rawWidth
+    private val rotatedHeight = if (quarterTurn) rawWidth else rawHeight
+    private val useSupersampling = maxOf(
+        rotatedWidth.toFloat() / outputWidth.coerceAtLeast(1).toFloat(),
+        rotatedHeight.toFloat() / outputHeight.coerceAtLeast(1).toFloat(),
+    ) >= SUPERSAMPLE_DOWNSCALE_THRESHOLD
+
     private var eglDisplay: EGLDisplay = EGL14.EGL_NO_DISPLAY
     private var eglContext: EGLContext = EGL14.EGL_NO_CONTEXT
     private var eglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
@@ -86,6 +175,7 @@ internal class EglFrameRenderer(val outputWidth: Int, val outputHeight: Int, rot
     private var positionHandle: Int = -1
     private var texCoordHandle: Int = -1
     private var stMatrixHandle: Int = -1
+    private var halfPixelStepHandle: Int = -1
     private var renderedFrames: Int = 0
 
     private val vertexBuffer: FloatBuffer
@@ -105,7 +195,7 @@ internal class EglFrameRenderer(val outputWidth: Int, val outputHeight: Int, rot
         get() = outputSurface ?: throw IOException("EglFrameRenderer surface unavailable")
 
     init {
-        val vertices = EglQuadGeometry.quadVerticesForRotation(rotationDegrees)
+        val vertices = EglQuadGeometry.quadVerticesForRotation(normalizedRotation)
         vertexBuffer = ByteBuffer.allocateDirect(vertices.size * BYTES_PER_FLOAT)
             .order(ByteOrder.nativeOrder())
             .asFloatBuffer()
@@ -138,6 +228,36 @@ internal class EglFrameRenderer(val outputWidth: Int, val outputHeight: Int, rot
         awaitNewImage()
         st.updateTexImage()
         st.getTransformMatrix(stMatrix)
+        val rawSx = stMatrix[0]
+        val rawOx = stMatrix[12]
+        val rawSy = stMatrix[5]
+        val rawOy = stMatrix[13]
+        val unshrunk = EglQuadGeometry.unshrinkSurfaceTransformMatrix(stMatrix, rawWidth, rawHeight)
+        if (BuildConfig.DEBUG && renderedFrames == 0 && logger != null) {
+            PerfLogStore.log(
+                logger,
+                String.format(
+                    Locale.US,
+                    "EGL_FRAME0 raw=%dx%d out=%dx%d rot=%d supersample=%b unshrunk=%b " +
+                        "stRaw=(%.5f,%.5f,%.5f,%.5f) stUsed=(%.5f,%.5f,%.5f,%.5f)",
+                    rawWidth,
+                    rawHeight,
+                    outputWidth,
+                    outputHeight,
+                    normalizedRotation,
+                    useSupersampling,
+                    unshrunk,
+                    rawSx,
+                    rawOx,
+                    rawSy,
+                    rawOy,
+                    stMatrix[0],
+                    stMatrix[12],
+                    stMatrix[5],
+                    stMatrix[13],
+                ),
+            )
+        }
         drawFrame(checkErrors)
         pixelBuffer.rewind()
         GLES20.glReadPixels(
@@ -182,6 +302,13 @@ internal class EglFrameRenderer(val outputWidth: Int, val outputHeight: Int, rot
     private fun drawFrame(checkErrors: Boolean) {
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, textureId)
         GLES20.glUniformMatrix4fv(stMatrixHandle, 1, false, stMatrix, 0)
+        if (useSupersampling && halfPixelStepHandle >= 0) {
+            val uDivisor = if (quarterTurn) outputHeight else outputWidth
+            val vDivisor = if (quarterTurn) outputWidth else outputHeight
+            val stepU = SUBPIXEL_TAP_OFFSET * abs(stMatrix[0]) / uDivisor.coerceAtLeast(1)
+            val stepV = SUBPIXEL_TAP_OFFSET * abs(stMatrix[5]) / vDivisor.coerceAtLeast(1)
+            GLES20.glUniform2f(halfPixelStepHandle, stepU, stepV)
+        }
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, EglQuadGeometry.VERTEX_COUNT)
         if (checkErrors) {
             checkGlError("glDrawArrays")
@@ -238,10 +365,14 @@ internal class EglFrameRenderer(val outputWidth: Int, val outputHeight: Int, rot
     }
 
     private fun initGl() {
-        programId = createProgram(VERTEX_SHADER, FRAGMENT_SHADER)
+        val fragmentSource = if (useSupersampling) FRAGMENT_SHADER_SUPERSAMPLE else FRAGMENT_SHADER
+        programId = createProgram(VERTEX_SHADER, fragmentSource)
         positionHandle = GLES20.glGetAttribLocation(programId, "aPosition")
         texCoordHandle = GLES20.glGetAttribLocation(programId, "aTextureCoord")
         stMatrixHandle = GLES20.glGetUniformLocation(programId, "uSTMatrix")
+        if (useSupersampling) {
+            halfPixelStepHandle = GLES20.glGetUniformLocation(programId, "uHalfPixelStep")
+        }
         requireGl(positionHandle >= 0 && texCoordHandle >= 0 && stMatrixHandle >= 0, "Shader attribute lookup failed")
 
         val textures = IntArray(1)
@@ -416,12 +547,15 @@ internal class EglFrameRenderer(val outputWidth: Int, val outputHeight: Int, rot
         const val VERTEX_STRIDE_BYTES = EglQuadGeometry.FLOATS_PER_VERTEX * BYTES_PER_FLOAT
         const val FRAME_WAIT_TIMEOUT_NS = 2_500_000_000L
         const val NANOS_PER_MS = 1_000_000L
+        const val SUPERSAMPLE_DOWNSCALE_THRESHOLD = 1.8f
+        const val SUBPIXEL_TAP_OFFSET = 0.25f
 
         const val VERTEX_SHADER = """
-            uniform mat4 uSTMatrix;
-            attribute vec4 aPosition;
-            attribute vec4 aTextureCoord;
-            varying vec2 vTextureCoord;
+            precision highp float;
+            uniform highp mat4 uSTMatrix;
+            attribute highp vec4 aPosition;
+            attribute highp vec4 aTextureCoord;
+            varying highp vec2 vTextureCoord;
             void main() {
                 gl_Position = aPosition;
                 vTextureCoord = (uSTMatrix * aTextureCoord).xy;
@@ -430,11 +564,35 @@ internal class EglFrameRenderer(val outputWidth: Int, val outputHeight: Int, rot
 
         const val FRAGMENT_SHADER = """
             #extension GL_OES_EGL_image_external : require
+            #ifdef GL_FRAGMENT_PRECISION_HIGH
+            precision highp float;
+            #else
             precision mediump float;
+            #endif
             varying vec2 vTextureCoord;
             uniform samplerExternalOES sTexture;
             void main() {
                 gl_FragColor = texture2D(sTexture, vTextureCoord);
+            }
+        """
+
+        const val FRAGMENT_SHADER_SUPERSAMPLE = """
+            #extension GL_OES_EGL_image_external : require
+            #ifdef GL_FRAGMENT_PRECISION_HIGH
+            precision highp float;
+            #else
+            precision mediump float;
+            #endif
+            varying vec2 vTextureCoord;
+            uniform vec2 uHalfPixelStep;
+            uniform samplerExternalOES sTexture;
+            void main() {
+                vec2 d = uHalfPixelStep;
+                vec4 c0 = texture2D(sTexture, vTextureCoord + vec2(-d.x, -d.y));
+                vec4 c1 = texture2D(sTexture, vTextureCoord + vec2( d.x, -d.y));
+                vec4 c2 = texture2D(sTexture, vTextureCoord + vec2(-d.x,  d.y));
+                vec4 c3 = texture2D(sTexture, vTextureCoord + vec2( d.x,  d.y));
+                gl_FragColor = (c0 + c1 + c2 + c3) * 0.25;
             }
         """
     }

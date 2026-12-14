@@ -37,6 +37,7 @@ object PerfLogStore {
         " MEDIACODEC_OPEN ",
         " MEDIACODEC_SUMMARY ",
         " MEDIACODEC_FALLBACK ",
+        " EGL_FRAME0 ",
         " RETRIEVER_SUMMARY ",
         " MEDIASTORE_SUMMARY ",
     )

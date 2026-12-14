@@ -103,6 +103,9 @@ class MediaCodecFrameSource(private val context: Context, private val uriString:
                         outputWidth = dims.outputWidth,
                         outputHeight = dims.outputHeight,
                         rotationDegrees = dims.normalizedRotationDegrees,
+                        rawWidth = track.rawWidth,
+                        rawHeight = track.rawHeight,
+                        logger = logger,
                     )
                     renderer = created
                     created.surface
