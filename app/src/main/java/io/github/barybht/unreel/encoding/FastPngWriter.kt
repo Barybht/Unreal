@@ -7,14 +7,71 @@ import java.util.zip.CRC32
 import java.util.zip.Deflater
 
 /**
+ * Reusable per-worker scratch state for [FastPngWriter], avoiding per-frame array allocations
+ * and native zlib init/free churn across multi-thousand-frame exports.
+ */
+internal class FastPngScratch(compressionLevel: Int = Deflater.BEST_SPEED) : AutoCloseable {
+    val deflater = Deflater(compressionLevel)
+    val crc = CRC32()
+    val headerPacket = ByteArray(FastPngWriter.SIGNATURE_AND_IHDR_BYTES).apply {
+        System.arraycopy(FastPngWriter.PNG_SIGNATURE, 0, this, 0, FastPngWriter.PNG_SIGNATURE.size)
+        val ihdrStart = FastPngWriter.PNG_SIGNATURE.size
+        FastPngWriter.writeIntBe(this, ihdrStart, FastPngWriter.IHDR_LENGTH)
+        System.arraycopy(FastPngWriter.TYPE_IHDR, 0, this, ihdrStart + 4, 4)
+        this[ihdrStart + 16] = FastPngWriter.BIT_DEPTH_8
+        this[ihdrStart + 17] = FastPngWriter.COLOR_TYPE_RGB
+        this[ihdrStart + 18] = FastPngWriter.COMPRESSION_DEFLATE
+        this[ihdrStart + 19] = FastPngWriter.FILTER_ADAPTIVE
+        this[ihdrStart + 20] = FastPngWriter.INTERLACE_NONE
+    }
+    val idatPacket = ByteArray(FastPngWriter.IDAT_PACKET_CAPACITY).apply {
+        System.arraycopy(FastPngWriter.TYPE_IDAT, 0, this, 4, 4)
+    }
+
+    private var currentLevel = compressionLevel
+    private var currentStrategy = Deflater.DEFAULT_STRATEGY
+
+    var argbStrip = IntArray(0)
+        private set
+    var filteredStrip = ByteArray(0)
+        private set
+
+    fun ensureStripBuffers(pixelCount: Int, filteredByteCount: Int) {
+        if (argbStrip.size < pixelCount) {
+            argbStrip = IntArray(pixelCount)
+        }
+        if (filteredStrip.size < filteredByteCount) {
+            filteredStrip = ByteArray(filteredByteCount)
+        }
+    }
+
+    fun prepareDeflater(level: Int, strategy: Int) {
+        deflater.reset()
+        if (level != currentLevel) {
+            deflater.setLevel(level)
+            currentLevel = level
+        }
+        if (strategy != currentStrategy) {
+            deflater.setStrategy(strategy)
+            currentStrategy = strategy
+        }
+    }
+
+    override fun close() {
+        deflater.end()
+    }
+}
+
+/**
  * Pure-Kotlin lossless 24-bit RGB PNG writer using [Deflater.BEST_SPEED] and fixed `Sub` row
  * filtering over bounded pixel strips.
  *
- * Avoids Android's slow default Skia/libpng level-6 RGBA compression (~420 ms/frame at 1080p)
- * with zero NDK binaries, zero extra dependencies, and bounded ~450 KB scratch memory per worker.
+ * Inspects strip 0's residual zero density to pick [Deflater.HUFFMAN_ONLY] for natural/noisy
+ * video frames (faster and smaller than level-1 LZ77) and [Deflater.DEFAULT_STRATEGY] for flat
+ * UI or screen-recording frames where long zero runs compress tightly.
  */
 internal object FastPngWriter {
-    private val PNG_SIGNATURE = byteArrayOf(
+    val PNG_SIGNATURE = byteArrayOf(
         0x89.toByte(),
         0x50,
         0x4E,
@@ -24,8 +81,8 @@ internal object FastPngWriter {
         0x1A,
         0x0A,
     )
-    private val TYPE_IHDR = byteArrayOf(0x49, 0x48, 0x44, 0x52) // "IHDR"
-    private val TYPE_IDAT = byteArrayOf(0x49, 0x44, 0x41, 0x54) // "IDAT"
+    val TYPE_IHDR = byteArrayOf(0x49, 0x48, 0x44, 0x52) // "IHDR"
+    val TYPE_IDAT = byteArrayOf(0x49, 0x44, 0x41, 0x54) // "IDAT"
     private val IEND_CHUNK = byteArrayOf(
         0x00,
         0x00,
@@ -41,97 +98,128 @@ internal object FastPngWriter {
         0x82.toByte(),
     )
 
-    private const val BIT_DEPTH_8: Byte = 8
-    private const val COLOR_TYPE_RGB: Byte = 2
-    private const val COMPRESSION_DEFLATE: Byte = 0
-    private const val FILTER_ADAPTIVE: Byte = 0
-    private const val INTERLACE_NONE: Byte = 0
+    const val BIT_DEPTH_8: Byte = 8
+    const val COLOR_TYPE_RGB: Byte = 2
+    const val COMPRESSION_DEFLATE: Byte = 0
+    const val FILTER_ADAPTIVE: Byte = 0
+    const val INTERLACE_NONE: Byte = 0
     private const val FILTER_SUB: Byte = 1
 
-    private const val IHDR_LENGTH = 13
+    const val IHDR_LENGTH = 13
+    private const val CHUNK_HEADER_BYTES = 8
+    private const val CHUNK_CRC_BYTES = 4
+    private const val CHUNK_OVERHEAD_BYTES = CHUNK_HEADER_BYTES + CHUNK_CRC_BYTES
+    const val SIGNATURE_AND_IHDR_BYTES = 8 + CHUNK_OVERHEAD_BYTES + IHDR_LENGTH
     private const val RGB_BYTES_PER_PIXEL = 3
     private const val MAX_STRIP_PIXELS = 65_536
-    private const val IDAT_CHUNK_SIZE = 64 * 1024
+    private const val IDAT_PAYLOAD_SIZE = 128 * 1024
+    const val IDAT_PACKET_CAPACITY = CHUNK_HEADER_BYTES + IDAT_PAYLOAD_SIZE + CHUNK_CRC_BYTES
     private const val BYTE_MASK = 0xFF
+    private const val FLAT_ZERO_PERCENT_THRESHOLD = 35
+    private const val PERCENT_SCALE = 100L
+    private const val MAX_CONSECUTIVE_EMPTY_DEFLATES = 2
 
     /**
      * Writes a standard 24-bit RGB PNG for a [width] x [height] opaque image to [out].
      *
      * [readArgbStrip] must populate `dst[0 until width * rows]` with packed `0xAARRGGBB` pixels
      * starting at scanline [startY] (row stride = [width]). Alpha bits are ignored.
+     * Pass a worker-scoped [scratch] instance to reuse buffers and the native [Deflater].
      */
     fun writeRgb(
         width: Int,
         height: Int,
         out: OutputStream,
         compressionLevel: Int = Deflater.BEST_SPEED,
+        scratch: FastPngScratch? = null,
+        strategyOverride: Int? = null,
         readArgbStrip: (dst: IntArray, startY: Int, rows: Int) -> Unit,
     ) {
         require(width > 0 && height > 0) { "PNG dimensions must be positive: ${width}x$height" }
+        if (scratch != null) {
+            writeRgbWithScratch(width, height, out, compressionLevel, scratch, strategyOverride, readArgbStrip)
+        } else {
+            FastPngScratch(compressionLevel).use { owned ->
+                writeRgbWithScratch(width, height, out, compressionLevel, owned, strategyOverride, readArgbStrip)
+            }
+        }
+    }
 
-        val crc = CRC32()
-        val intBuf = ByteArray(4)
+    internal fun chooseDeflaterStrategy(filteredStrip: ByteArray, length: Int): Int {
+        if (length <= 0) return Deflater.DEFAULT_STRATEGY
+        var zeroBytes = 0L
+        for (i in 0 until length) {
+            if (filteredStrip[i].toInt() == 0) {
+                zeroBytes++
+            }
+        }
+        return if (zeroBytes * PERCENT_SCALE >= length.toLong() * FLAT_ZERO_PERCENT_THRESHOLD) {
+            Deflater.DEFAULT_STRATEGY
+        } else {
+            Deflater.HUFFMAN_ONLY
+        }
+    }
 
-        out.write(PNG_SIGNATURE)
-        writeIhdr(out, width, height, crc, intBuf)
+    private fun writeRgbWithScratch(
+        width: Int,
+        height: Int,
+        out: OutputStream,
+        compressionLevel: Int,
+        scratch: FastPngScratch,
+        strategyOverride: Int?,
+        readArgbStrip: (dst: IntArray, startY: Int, rows: Int) -> Unit,
+    ) {
+        writeSignatureAndIhdr(out, width, height, scratch)
 
         val maxStripRows = (MAX_STRIP_PIXELS / width).coerceIn(1, height)
         val rowStride = 1 + width * RGB_BYTES_PER_PIXEL
-        val argbStrip = IntArray(width * maxStripRows)
-        val filteredStrip = ByteArray(maxStripRows * rowStride)
-        val idatBuffer = ByteArray(IDAT_CHUNK_SIZE)
+        scratch.ensureStripBuffers(width * maxStripRows, maxStripRows * rowStride)
+        val argbStrip = scratch.argbStrip
+        val filteredStrip = scratch.filteredStrip
         var idatPos = 0
 
-        val deflater = Deflater(compressionLevel)
-        try {
-            var y = 0
-            while (y < height) {
-                val rows = minOf(maxStripRows, height - y)
-                readArgbStrip(argbStrip, y, rows)
-                val filteredBytes = filterSubRgb(argbStrip, width, rows, filteredStrip)
-                deflater.setInput(filteredStrip, 0, filteredBytes)
-                idatPos = drainDeflater(
-                    deflater = deflater,
-                    isDone = { deflater.needsInput() },
-                    idatBuffer = idatBuffer,
-                    idatPosStart = idatPos,
-                    out = out,
-                    crc = crc,
-                    intBuf = intBuf,
-                )
-                y += rows
+        var y = 0
+        while (y < height) {
+            val rows = minOf(maxStripRows, height - y)
+            readArgbStrip(argbStrip, y, rows)
+            val filteredBytes = filterSubRgb(argbStrip, width, rows, filteredStrip)
+            if (y == 0) {
+                val strategy = strategyOverride ?: chooseDeflaterStrategy(filteredStrip, filteredBytes)
+                scratch.prepareDeflater(compressionLevel, strategy)
             }
-
-            deflater.finish()
+            scratch.deflater.setInput(filteredStrip, 0, filteredBytes)
             idatPos = drainDeflater(
-                deflater = deflater,
-                isDone = { deflater.finished() },
-                idatBuffer = idatBuffer,
+                scratch = scratch,
+                isDone = { scratch.deflater.needsInput() },
                 idatPosStart = idatPos,
                 out = out,
-                crc = crc,
-                intBuf = intBuf,
             )
-            if (idatPos > 0) {
-                writeChunk(out, TYPE_IDAT, idatBuffer, idatPos, crc, intBuf)
-            }
-        } finally {
-            deflater.end()
+            y += rows
+        }
+
+        scratch.deflater.finish()
+        idatPos = drainDeflater(
+            scratch = scratch,
+            isDone = { scratch.deflater.finished() },
+            idatPosStart = idatPos,
+            out = out,
+        )
+        if (idatPos > 0) {
+            flushIdatPacket(out, scratch, idatPos)
         }
 
         out.write(IEND_CHUNK)
     }
 
-    private fun writeIhdr(out: OutputStream, width: Int, height: Int, crc: CRC32, intBuf: ByteArray) {
-        val ihdr = ByteArray(IHDR_LENGTH)
-        writeIntBe(ihdr, 0, width)
-        writeIntBe(ihdr, 4, height)
-        ihdr[8] = BIT_DEPTH_8
-        ihdr[9] = COLOR_TYPE_RGB
-        ihdr[10] = COMPRESSION_DEFLATE
-        ihdr[11] = FILTER_ADAPTIVE
-        ihdr[12] = INTERLACE_NONE
-        writeChunk(out, TYPE_IHDR, ihdr, IHDR_LENGTH, crc, intBuf)
+    private fun writeSignatureAndIhdr(out: OutputStream, width: Int, height: Int, scratch: FastPngScratch) {
+        val packet = scratch.headerPacket
+        val ihdrStart = PNG_SIGNATURE.size
+        writeIntBe(packet, ihdrStart + CHUNK_HEADER_BYTES, width)
+        writeIntBe(packet, ihdrStart + CHUNK_HEADER_BYTES + 4, height)
+        scratch.crc.reset()
+        scratch.crc.update(packet, ihdrStart + 4, 4 + IHDR_LENGTH)
+        writeIntBe(packet, ihdrStart + CHUNK_HEADER_BYTES + IHDR_LENGTH, scratch.crc.value.toInt())
+        out.write(packet, 0, SIGNATURE_AND_IHDR_BYTES)
     }
 
     private fun filterSubRgb(argb: IntArray, width: Int, rows: Int, out: ByteArray): Int {
@@ -159,56 +247,43 @@ internal object FastPngWriter {
     }
 
     private fun drainDeflater(
-        deflater: Deflater,
+        scratch: FastPngScratch,
         isDone: () -> Boolean,
-        idatBuffer: ByteArray,
         idatPosStart: Int,
         out: OutputStream,
-        crc: CRC32,
-        intBuf: ByteArray,
     ): Int {
+        val deflater = scratch.deflater
+        val packet = scratch.idatPacket
         var idatPos = idatPosStart
-        var keepDraining = true
-        while (keepDraining && !isDone()) {
-            val remaining = idatBuffer.size - idatPos
-            val produced = deflater.deflate(idatBuffer, idatPos, remaining)
+        var consecutiveEmpty = 0
+        while (!isDone() && consecutiveEmpty < MAX_CONSECUTIVE_EMPTY_DEFLATES) {
+            val remaining = IDAT_PAYLOAD_SIZE - idatPos
+            val produced = deflater.deflate(packet, CHUNK_HEADER_BYTES + idatPos, remaining)
             if (produced > 0) {
+                consecutiveEmpty = 0
                 idatPos += produced
-                if (idatPos == idatBuffer.size) {
-                    writeChunk(out, TYPE_IDAT, idatBuffer, idatPos, crc, intBuf)
+                if (idatPos == IDAT_PAYLOAD_SIZE) {
+                    flushIdatPacket(out, scratch, idatPos)
                     idatPos = 0
                 }
             } else {
-                keepDraining = false
+                // Deflater.setStrategy() can return 0 bytes once while applying deflateParams().
+                consecutiveEmpty++
             }
         }
         return idatPos
     }
 
-    private fun writeChunk(
-        out: OutputStream,
-        type: ByteArray,
-        data: ByteArray,
-        length: Int,
-        crc: CRC32,
-        intBuf: ByteArray,
-    ) {
-        writeIntBe(intBuf, 0, length)
-        out.write(intBuf, 0, 4)
-        out.write(type, 0, 4)
-        if (length > 0) {
-            out.write(data, 0, length)
-        }
-        crc.reset()
-        crc.update(type, 0, 4)
-        if (length > 0) {
-            crc.update(data, 0, length)
-        }
-        writeIntBe(intBuf, 0, crc.value.toInt())
-        out.write(intBuf, 0, 4)
+    private fun flushIdatPacket(out: OutputStream, scratch: FastPngScratch, payloadLength: Int) {
+        val packet = scratch.idatPacket
+        writeIntBe(packet, 0, payloadLength)
+        scratch.crc.reset()
+        scratch.crc.update(packet, 4, 4 + payloadLength)
+        writeIntBe(packet, CHUNK_HEADER_BYTES + payloadLength, scratch.crc.value.toInt())
+        out.write(packet, 0, CHUNK_OVERHEAD_BYTES + payloadLength)
     }
 
-    private fun writeIntBe(buf: ByteArray, offset: Int, value: Int) {
+    internal fun writeIntBe(buf: ByteArray, offset: Int, value: Int) {
         buf[offset] = (value ushr 24).toByte()
         buf[offset + 1] = (value ushr 16).toByte()
         buf[offset + 2] = (value ushr 8).toByte()

@@ -51,7 +51,7 @@ class ZipExporter(
             ZipSession(
                 resolver = resolver,
                 zipUri = uri,
-                zipOut = ZipOutputStream(rawOut.buffered()),
+                zipOut = ZipOutputStream(rawOut.buffered(ZIP_STREAM_BUFFER_BYTES)),
                 destinationDisplayName = zipFilename,
                 logger = logger,
             )
@@ -73,17 +73,22 @@ class ZipExporter(
         private val logger: Logger,
     ) : FrameSaveSession {
         private var closed = false
+        private val crc = CRC32()
 
-        override suspend fun writeFrame(filename: String, bytes: ByteArray): String? {
-            val crc = CRC32().apply { update(bytes) }.value
+        override suspend fun writeFrame(filename: String, bytes: ByteArray): String? =
+            writeFrame(filename, bytes, bytes.size)
+
+        override suspend fun writeFrame(filename: String, bytes: ByteArray, length: Int): String? {
+            crc.reset()
+            crc.update(bytes, 0, length)
             val entry = ZipEntry(filename).apply {
                 method = ZipEntry.STORED
-                size = bytes.size.toLong()
-                compressedSize = bytes.size.toLong()
-                this.crc = crc
+                size = length.toLong()
+                compressedSize = length.toLong()
+                this.crc = this@ZipSession.crc.value
             }
             zipOut.putNextEntry(entry)
-            zipOut.write(bytes)
+            zipOut.write(bytes, 0, length)
             zipOut.closeEntry()
             return null
         }
@@ -113,5 +118,6 @@ class ZipExporter(
     private companion object {
         const val TAG = "ZipExporter"
         const val ZIP_MIME_TYPE = "application/zip"
+        const val ZIP_STREAM_BUFFER_BYTES = 128 * 1024
     }
 }

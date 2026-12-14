@@ -228,4 +228,62 @@ class ExtractionPipelineIoTest {
         assertEquals(3L, ok.bytesWritten)
         assertArrayEquals(byteArrayOf(7, 8, 9), capturedBytes)
     }
+
+    @Test
+    fun reusableBuffer_avoidsCopyInSerializedDispatchAndTrimsOversizedCapacity() = runTest {
+        val capturedPayloads = mutableListOf<ByteArray>()
+        val sliceCalls = AtomicInteger(0)
+        val session = object : FrameSaveSession {
+            override val destinationDisplayName: String = "frames.zip"
+            override val supportsConcurrentWrites: Boolean = false
+
+            override suspend fun writeFrame(filename: String, bytes: ByteArray): String? =
+                error("Expected length-aware writeFrame overload")
+
+            override suspend fun writeFrame(filename: String, bytes: ByteArray, length: Int): String? {
+                sliceCalls.incrementAndGet()
+                capturedPayloads.add(bytes.copyOf(length))
+                return null
+            }
+
+            override suspend fun finish(): List<String> = emptyList()
+
+            override suspend fun abort() = Unit
+        }
+
+        val reusable = ReusableByteArrayOutputStream(initialCapacity = 16, maxRetainedCapacity = 64)
+        val mutex = Mutex()
+
+        val first = dispatchFrameExportWrite(
+            filename = "f1.png",
+            session = session,
+            saverMutex = mutex,
+            ioDispatcher = Dispatchers.IO,
+            reusableBuffer = reusable,
+            encodeTo = { out ->
+                out.write(ByteArray(128) { it.toByte() })
+                true
+            },
+            onRecycleFrame = {},
+        )
+        assertEquals(128L, first.bytesWritten)
+        assertTrue(reusable.rawBuffer().size >= 128)
+
+        val second = dispatchFrameExportWrite(
+            filename = "f2.png",
+            session = session,
+            saverMutex = mutex,
+            ioDispatcher = Dispatchers.IO,
+            reusableBuffer = reusable,
+            encodeTo = { out ->
+                out.write(byteArrayOf(10, 20, 30))
+                true
+            },
+            onRecycleFrame = {},
+        )
+        assertEquals(3L, second.bytesWritten)
+        assertEquals(16, reusable.rawBuffer().size)
+        assertEquals(2, sliceCalls.get())
+        assertArrayEquals(byteArrayOf(10, 20, 30), capturedPayloads[1])
+    }
 }

@@ -15,6 +15,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.view.Surface
 import androidx.core.graphics.createBitmap
+import io.github.barybht.unreel.BuildConfig
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -85,6 +86,7 @@ internal class EglFrameRenderer(val outputWidth: Int, val outputHeight: Int, rot
     private var positionHandle: Int = -1
     private var texCoordHandle: Int = -1
     private var stMatrixHandle: Int = -1
+    private var renderedFrames: Int = 0
 
     private val vertexBuffer: FloatBuffer
     private val stMatrix = FloatArray(MATRIX_SIZE)
@@ -132,10 +134,11 @@ internal class EglFrameRenderer(val outputWidth: Int, val outputHeight: Int, rot
         bitmapSupplier: (width: Int, height: Int) -> Bitmap = { w, h -> createBitmap(w, h) },
     ): Bitmap {
         val st = surfaceTexture ?: throw IOException("SurfaceTexture already released")
+        val checkErrors = BuildConfig.DEBUG || renderedFrames == 0
         awaitNewImage()
         st.updateTexImage()
         st.getTransformMatrix(stMatrix)
-        drawFrame()
+        drawFrame(checkErrors)
         pixelBuffer.rewind()
         GLES20.glReadPixels(
             0,
@@ -146,7 +149,10 @@ internal class EglFrameRenderer(val outputWidth: Int, val outputHeight: Int, rot
             GLES20.GL_UNSIGNED_BYTE,
             pixelBuffer,
         )
-        checkGlError("glReadPixels")
+        if (checkErrors) {
+            checkGlError("glReadPixels")
+        }
+        renderedFrames++
         pixelBuffer.rewind()
 
         val bitmap = try {
@@ -173,37 +179,13 @@ internal class EglFrameRenderer(val outputWidth: Int, val outputHeight: Int, rot
         }
     }
 
-    private fun drawFrame() {
-        GLES20.glViewport(0, 0, outputWidth, outputHeight)
-        GLES20.glUseProgram(programId)
-        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+    private fun drawFrame(checkErrors: Boolean) {
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, textureId)
-
-        vertexBuffer.position(0)
-        GLES20.glVertexAttribPointer(
-            positionHandle,
-            2,
-            GLES20.GL_FLOAT,
-            false,
-            VERTEX_STRIDE_BYTES,
-            vertexBuffer,
-        )
-        GLES20.glEnableVertexAttribArray(positionHandle)
-
-        vertexBuffer.position(2)
-        GLES20.glVertexAttribPointer(
-            texCoordHandle,
-            2,
-            GLES20.GL_FLOAT,
-            false,
-            VERTEX_STRIDE_BYTES,
-            vertexBuffer,
-        )
-        GLES20.glEnableVertexAttribArray(texCoordHandle)
-
         GLES20.glUniformMatrix4fv(stMatrixHandle, 1, false, stMatrix, 0)
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, EglQuadGeometry.VERTEX_COUNT)
-        checkGlError("glDrawArrays")
+        if (checkErrors) {
+            checkGlError("glDrawArrays")
+        }
     }
 
     private fun initEgl() {
@@ -265,6 +247,7 @@ internal class EglFrameRenderer(val outputWidth: Int, val outputHeight: Int, rot
         val textures = IntArray(1)
         GLES20.glGenTextures(1, textures, 0)
         textureId = textures[0]
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, textureId)
         GLES20.glTexParameteri(
             GLES11Ext.GL_TEXTURE_EXTERNAL_OES,
@@ -286,7 +269,34 @@ internal class EglFrameRenderer(val outputWidth: Int, val outputHeight: Int, rot
             GLES20.GL_TEXTURE_WRAP_T,
             GLES20.GL_CLAMP_TO_EDGE,
         )
-        checkGlError("initGl texture")
+
+        // Private single-program EGL context: bind static pipeline state once instead of per frame.
+        GLES20.glDisable(GLES20.GL_DEPTH_TEST)
+        GLES20.glDisable(GLES20.GL_BLEND)
+        GLES20.glDisable(GLES20.GL_DITHER)
+        GLES20.glViewport(0, 0, outputWidth, outputHeight)
+        GLES20.glUseProgram(programId)
+        vertexBuffer.position(0)
+        GLES20.glVertexAttribPointer(
+            positionHandle,
+            2,
+            GLES20.GL_FLOAT,
+            false,
+            VERTEX_STRIDE_BYTES,
+            vertexBuffer,
+        )
+        GLES20.glEnableVertexAttribArray(positionHandle)
+        vertexBuffer.position(2)
+        GLES20.glVertexAttribPointer(
+            texCoordHandle,
+            2,
+            GLES20.GL_FLOAT,
+            false,
+            VERTEX_STRIDE_BYTES,
+            vertexBuffer,
+        )
+        GLES20.glEnableVertexAttribArray(texCoordHandle)
+        checkGlError("initGl")
     }
 
     private fun initSurface() {

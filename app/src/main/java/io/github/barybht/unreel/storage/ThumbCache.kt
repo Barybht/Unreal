@@ -197,7 +197,7 @@ class ThumbCache(private val context: Context, private val dispatchers: Dispatch
         const val SHARE_DIR = "share"
         const val CACHE_SIZE_KB = 32 * 1024
         const val BYTES_PER_KB = 1024
-        const val SHARE_STREAM_BUFFER_BYTES = 64 * 1024
+        const val SHARE_STREAM_BUFFER_BYTES = 128 * 1024
         val SAFE_ID_REGEX = Regex("""[^A-Za-z0-9_-]""")
     }
 }

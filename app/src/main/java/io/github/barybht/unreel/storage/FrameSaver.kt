@@ -37,6 +37,13 @@ interface FrameSaveSession {
     suspend fun writeFrame(filename: String, bytes: ByteArray): String?
 
     /**
+     * Writes `bytes[0 until length]` without requiring callers with a reusable buffer to allocate
+     * an exact-size copy. Defaults to slicing and delegating to [writeFrame].
+     */
+    suspend fun writeFrame(filename: String, bytes: ByteArray, length: Int): String? =
+        writeFrame(filename, if (length == bytes.size) bytes else bytes.copyOf(length))
+
+    /**
      * Streams encoded bytes directly into the destination without materializing an intermediate
      * [ByteArray]. Implementations default to buffering and delegating to [writeFrame].
      */

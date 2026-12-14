@@ -82,6 +82,40 @@ class FastPngWriterTest {
         }
     }
 
+    @Test
+    fun adaptiveStrategyAndReusableScratch_alternateCleanlyAcrossFrameTypesAndSizes() {
+        val flatFiltered = ByteArray(100) { idx -> if (idx == 0) 1 else 0 }
+        val noisyFiltered = ByteArray(100) { idx -> ((idx * 7 + 1) and 0xFF).toByte() }
+        assertEquals(
+            java.util.zip.Deflater.DEFAULT_STRATEGY,
+            FastPngWriter.chooseDeflaterStrategy(flatFiltered, flatFiltered.size),
+        )
+        assertEquals(
+            java.util.zip.Deflater.HUFFMAN_ONLY,
+            FastPngWriter.chooseDeflaterStrategy(noisyFiltered, noisyFiltered.size),
+        )
+
+        val rng = Random(77L)
+        val shapes = listOf(32 to 24, 640 to 320, 640 to 320, 200 to 150)
+        FastPngScratch().use { scratch ->
+            shapes.forEachIndexed { idx, (w, h) ->
+                val isFlat = idx % 2 == 0
+                val pixels = if (isFlat) {
+                    IntArray(w * h) { 0xFF1F242D.toInt() }
+                } else {
+                    IntArray(w * h) { (0xFF shl 24) or (rng.nextInt() and 0x00FFFFFF) }
+                }
+                val out = ByteArrayOutputStream()
+                FastPngWriter.writeRgb(w, h, out, scratch = scratch) { dst, startY, rows ->
+                    System.arraycopy(pixels, startY * w, dst, 0, rows * w)
+                }
+                val bytes = out.toByteArray()
+                verifyPngContainerAndCrcs(bytes, expectedWidth = w, expectedHeight = h)
+                assertBitExactRoundTrip(bytes, w, h, pixels)
+            }
+        }
+    }
+
     private fun pixelAt(x: Int, y: Int): Int {
         val r = (x * 3 + y * 5) and 0xFF
         val g = (x * 7 xor y * 11) and 0xFF

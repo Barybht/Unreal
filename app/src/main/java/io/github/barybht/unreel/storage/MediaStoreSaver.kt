@@ -262,7 +262,7 @@ class MediaStoreSaver(
         const val TAG = "MediaStoreSaver"
         const val ROOT_RELATIVE_PATH = "Pictures/Unreel"
         const val MAX_CONCURRENT_WRITERS = 3
-        const val STREAM_BUFFER_BYTES = 64 * 1024
+        const val STREAM_BUFFER_BYTES = 128 * 1024
         const val NANOS_PER_MS = 1_000_000.0
         const val BYTES_PER_MB = 1024.0 * 1024.0
     }

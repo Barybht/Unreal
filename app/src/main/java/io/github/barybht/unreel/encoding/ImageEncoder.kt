@@ -6,6 +6,16 @@ import android.graphics.Bitmap
 import java.io.OutputStream
 
 /**
+ * Worker-scoped encoding session that may reuse scratch buffers or native compressors across
+ * frames. Callers must [close] the session when the worker completes.
+ */
+interface EncoderSession : AutoCloseable {
+    fun encode(bitmap: Bitmap, quality: Int, out: OutputStream): Boolean
+
+    override fun close() = Unit
+}
+
+/**
  * Encodes an Android [Bitmap] into a specific image format.
  */
 interface ImageEncoder {
@@ -17,4 +27,13 @@ interface ImageEncoder {
      * Returns true if compression succeeded.
      */
     fun encode(bitmap: Bitmap, quality: Int, out: OutputStream): Boolean
+
+    /**
+     * Opens a worker-scoped [EncoderSession] that can amortize scratch buffer and compressor setup
+     * across multiple frames. Defaults to delegating directly to [encode].
+     */
+    fun newSession(): EncoderSession = object : EncoderSession {
+        override fun encode(bitmap: Bitmap, quality: Int, out: OutputStream): Boolean =
+            this@ImageEncoder.encode(bitmap, quality, out)
+    }
 }
