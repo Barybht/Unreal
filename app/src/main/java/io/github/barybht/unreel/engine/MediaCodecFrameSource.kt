@@ -73,9 +73,9 @@ class MediaCodecFrameSource(private val context: Context, private val uriString:
 
     private suspend fun decodeAndSendFrames(plan: FramePlan, maxWidth: Int?, emitFrame: suspend (Frame) -> Unit) {
         val targets = plan.targets
-        val trimStartUs = targets.first().timeUs.coerceAtLeast(0L)
-        val trimEndUs = targets.last().timeUs.coerceAtLeast(trimStartUs)
-        var targetCursor = 0
+        val defaultStartUs = targets.first().timeUs.coerceAtLeast(0L)
+        val defaultEndUs = targets.last().timeUs.coerceAtLeast(defaultStartUs)
+        val matchState = MatchLoopState(targets)
         var renderer: EglFrameRenderer? = null
         var glConvertTotalNs = 0L
         var glConvertCount = 0
@@ -83,8 +83,8 @@ class MediaCodecFrameSource(private val context: Context, private val uriString:
         try {
             decoder.openAndDecode(
                 uriString = uriString,
-                trimStartUs = trimStartUs,
-                trimEndUs = trimEndUs,
+                trimStartUs = defaultStartUs,
+                trimEndUs = defaultEndUs,
                 prepareSurface = { track ->
                     val dims = MediaCodecSelector.computeOutputDimensions(
                         rawWidth = track.rawWidth,
@@ -100,9 +100,26 @@ class MediaCodecFrameSource(private val context: Context, private val uriString:
                     renderer = created
                     created.surface
                 },
-                shouldRender = { _, ptsUs ->
-                    targetCursor < targets.size && ptsUs >= targets[targetCursor].timeUs
+                onBeforeDecodeLoop = { extractor, _ ->
+                    val samplePts = decoder.scanTrackPresentationTimestamps(extractor)
+                    val schedule = SequentialFrameMatcher.buildSchedule(plan, samplePts)
+                    if (!schedule.isEmpty) {
+                        matchState.cursor = SequentialFrameCursor(schedule)
+                        DecodeWindow(
+                            seekTargetUs = schedule.firstPtsUs,
+                            trimStartUs = (schedule.firstPtsUs - SequentialFrameMatcher.PTS_TOLERANCE_US)
+                                .coerceAtLeast(0L),
+                            trimEndUs = schedule.lastPtsUs + SequentialFrameMatcher.PTS_TOLERANCE_US,
+                        )
+                    } else {
+                        DecodeWindow(
+                            seekTargetUs = defaultStartUs,
+                            trimStartUs = defaultStartUs,
+                            trimEndUs = defaultEndUs + FALLBACK_END_MARGIN_US,
+                        )
+                    }
                 },
+                shouldRender = { _, ptsUs -> matchState.shouldRender(ptsUs) },
                 onRenderFrame = { codec, outputIndex, _, ptsUs ->
                     val activeRenderer = renderer ?: throw IOException("GL renderer not initialized")
                     val t0 = if (BuildConfig.DEBUG) System.nanoTime() else 0L
@@ -112,17 +129,7 @@ class MediaCodecFrameSource(private val context: Context, private val uriString:
                         glConvertTotalNs += System.nanoTime() - t0
                         glConvertCount++
                     }
-
-                    val matchedTargets = buildList {
-                        add(targets[targetCursor])
-                        targetCursor++
-                        while (targetCursor < targets.size && targets[targetCursor].timeUs <= ptsUs) {
-                            add(targets[targetCursor])
-                            targetCursor++
-                        }
-                    }
-                    emitMatchedTargets(primaryBitmap, matchedTargets, emitFrame)
-                    targetCursor < targets.size
+                    dispatchRenderedFrame(matchState, primaryBitmap, ptsUs, emitFrame)
                 },
                 extraStatsSuffix = {
                     if (glConvertCount == 0) {
@@ -139,6 +146,31 @@ class MediaCodecFrameSource(private val context: Context, private val uriString:
             )
         } finally {
             runCatching { renderer?.close() }
+        }
+    }
+
+    private suspend fun dispatchRenderedFrame(
+        state: MatchLoopState,
+        primaryBitmap: Bitmap,
+        ptsUs: Long,
+        emitFrame: suspend (Frame) -> Unit,
+    ): Boolean {
+        val decision = state.consume(ptsUs)
+        return when (decision) {
+            is FrameMatchDecision.Render -> {
+                emitMatchedTargets(primaryBitmap, decision.targets, emitFrame)
+                decision.hasMore
+            }
+
+            FrameMatchDecision.Skip -> {
+                primaryBitmap.recycle()
+                !state.isFinished()
+            }
+
+            FrameMatchDecision.Stop -> {
+                primaryBitmap.recycle()
+                false
+            }
         }
     }
 
@@ -182,8 +214,40 @@ class MediaCodecFrameSource(private val context: Context, private val uriString:
         }
     }
 
+    private class MatchLoopState(private val fallbackTargets: List<FrameTarget>) {
+        var cursor: SequentialFrameCursor? = null
+        private var fallbackIdx = 0
+
+        fun shouldRender(ptsUs: Long): Boolean {
+            val active = cursor
+            if (active != null) return active.shouldRender(ptsUs)
+            return fallbackIdx < fallbackTargets.size && ptsUs >= fallbackTargets[fallbackIdx].timeUs
+        }
+
+        fun isFinished(): Boolean {
+            val active = cursor
+            return active?.isFinished() ?: (fallbackIdx >= fallbackTargets.size)
+        }
+
+        fun consume(ptsUs: Long): FrameMatchDecision {
+            val active = cursor
+            if (active != null) return active.consume(ptsUs)
+            if (fallbackIdx >= fallbackTargets.size) return FrameMatchDecision.Stop
+            val matched = buildList {
+                add(fallbackTargets[fallbackIdx])
+                fallbackIdx++
+                while (fallbackIdx < fallbackTargets.size && fallbackTargets[fallbackIdx].timeUs <= ptsUs) {
+                    add(fallbackTargets[fallbackIdx])
+                    fallbackIdx++
+                }
+            }
+            return FrameMatchDecision.Render(targets = matched, hasMore = fallbackIdx < fallbackTargets.size)
+        }
+    }
+
     private companion object {
         const val NANOS_PER_MS = 1_000_000.0
+        const val FALLBACK_END_MARGIN_US = 100_000L
         val THREAD_COUNTER = AtomicInteger(0)
     }
 }

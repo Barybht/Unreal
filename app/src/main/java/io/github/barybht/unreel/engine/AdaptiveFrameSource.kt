@@ -70,7 +70,7 @@ class AdaptiveFrameSource(
     private val sequentialFactory: () -> FrameSource,
     private val retrieverFactory: () -> FrameSource,
     private val logger: Logger,
-    private val shouldUseSequential: (FramePlan) -> Boolean = { it.size > 1 },
+    private val shouldUseSequential: (FramePlan) -> Boolean = FrameSourceRouting::shouldUseSequential,
 ) : FrameSource {
     private val retrieverLock = Any()
     private var retrieverSource: FrameSource? = null

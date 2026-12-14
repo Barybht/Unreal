@@ -246,7 +246,12 @@ class ExtractionPipeline(
         val saverMutex = Mutex()
         val encoder = encoderRegistry.encoderFor(options.format)
         val maxWidth = options.targetMaxWidth(video)
-        val plan = FramePlan(targets = targets, useIndexLookup = useIndexLookup)
+        val plan = FramePlan(
+            targets = targets,
+            useIndexLookup = useIndexLookup,
+            sourceFps = video.fps,
+            sourceFrameCount = video.frameCount,
+        )
         val sanitizedBase = FilenameBuilder.sanitizeBaseName(video.displayName)
         var activeSession: io.github.barybht.unreel.storage.FrameSaveSession? = null
         val perf = ExtractionPerfRecorder(logger, passName = "EXPORT_${saver::class.java.simpleName}")

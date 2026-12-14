@@ -54,14 +54,42 @@ internal data class DecodeRunStats(
 )
 
 /**
+ * Exact seek and presentation-timestamp window computed before entering the sequential decode loop.
+ */
+internal data class DecodeWindow(val seekTargetUs: Long, val trimStartUs: Long, val trimEndUs: Long)
+
+/**
  * Sequential [MediaExtractor] + [MediaCodec] video decoder engine.
  *
- * Commit 1a provides the decode-only sequential path (selecting the video track, preferring a
- * hardware decoder, handling `INFO_OUTPUT_FORMAT_CHANGED` and EOS, trimming via
- * `SEEK_TO_PREVIOUS_SYNC`, discarding frames outside the trim range, skipping unwanted frames
- * via `releaseOutputBuffer(index, false)`, and releasing all resources in `finally`).
+ * Selects the video track, prefers a hardware decoder, handles `INFO_OUTPUT_FORMAT_CHANGED` and EOS,
+ * trims via `SEEK_TO_PREVIOUS_SYNC`, discards frames outside the trim range, skips unwanted frames
+ * via `releaseOutputBuffer(index, false)`, and releases all resources in `finally`.
  */
 internal class MediaCodecVideoDecoder(private val context: Context, private val logger: Logger) {
+    /**
+     * Demux-only scan collecting presentation timestamps of all samples in the currently selected
+     * track, sorted in presentation order (handles B-frame DTS/PTS reordering without decoding).
+     */
+    fun scanTrackPresentationTimestamps(extractor: MediaExtractor): LongArray {
+        extractor.seekTo(0L, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+        val timestamps = ArrayList<Long>(DEFAULT_PRESCAN_CAPACITY)
+        var count = 0
+        var hasMore = true
+        while (hasMore && count < MAX_PRESCAN_SAMPLES) {
+            val pts = extractor.sampleTime
+            if (pts < 0L) {
+                hasMore = false
+            } else {
+                timestamps.add(pts)
+                count++
+                hasMore = extractor.advance()
+            }
+        }
+        val result = LongArray(timestamps.size) { idx -> timestamps[idx] }
+        result.sort()
+        return result
+    }
+
     /**
      * Runs a decode-only sequential pass over `[trimStartUs, trimEndUs]` with no pixel conversion,
      * releasing every decoded buffer immediately with `render = false` and logging decoder info
@@ -96,7 +124,7 @@ internal class MediaCodecVideoDecoder(private val context: Context, private val 
         prepareSurface: (VideoTrackDescriptor) -> Surface?,
         shouldRender: (decodedIndexInRange: Int, ptsUs: Long) -> Boolean,
         onRenderFrame: suspend (codec: MediaCodec, outputIndex: Int, decodedIndexInRange: Int, ptsUs: Long) -> Boolean,
-        onBeforeDecodeLoop: ((MediaExtractor, VideoTrackDescriptor) -> Long)? = null,
+        onBeforeDecodeLoop: ((MediaExtractor, VideoTrackDescriptor) -> DecodeWindow)? = null,
         extraStatsSuffix: () -> String = { "" },
     ): DecodeRunStats {
         val extractor = MediaExtractor()
@@ -115,9 +143,12 @@ internal class MediaCodecVideoDecoder(private val context: Context, private val 
             val track = selectVideoTrack(extractor)
             val surface = prepareSurface(track)
 
-            val seekTargetUs = onBeforeDecodeLoop?.invoke(extractor, track) ?: trimStartUs
-            if (seekTargetUs > 0L) {
-                extractor.seekTo(seekTargetUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+            val window = onBeforeDecodeLoop?.invoke(extractor, track)
+                ?: DecodeWindow(seekTargetUs = trimStartUs, trimStartUs = trimStartUs, trimEndUs = trimEndUs)
+            if (window.seekTargetUs > 0L) {
+                extractor.seekTo(window.seekTargetUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+            } else {
+                extractor.seekTo(0L, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
             }
 
             val configured = openConfiguredCodec(track, surface)
@@ -131,8 +162,8 @@ internal class MediaCodecVideoDecoder(private val context: Context, private val 
             val counters = runDecodeLoop(
                 extractor = extractor,
                 codec = codec,
-                trimStartUs = trimStartUs,
-                trimEndUs = trimEndUs,
+                trimStartUs = window.trimStartUs,
+                trimEndUs = window.trimEndUs,
                 shouldRender = shouldRender,
                 onRenderFrame = onRenderFrame,
             )
@@ -464,6 +495,8 @@ internal class MediaCodecVideoDecoder(private val context: Context, private val 
         const val VIDEO_MIME_PREFIX = "video/"
         const val DEQUEUE_TIMEOUT_US = 10_000L
         const val BFRAME_TAIL_MARGIN_US = 500_000L
+        const val DEFAULT_PRESCAN_CAPACITY = 4_096
+        const val MAX_PRESCAN_SAMPLES = 500_000
         const val NANOS_PER_MS = 1_000_000.0
         const val MS_PER_SEC = 1_000.0
     }

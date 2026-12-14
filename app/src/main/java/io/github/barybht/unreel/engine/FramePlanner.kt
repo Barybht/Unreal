@@ -15,7 +15,12 @@ data class FrameTarget(val index: Int, val sourceFrameIndex: Int?, val timeUs: L
 /**
  * Ordered extraction plan produced by [FramePlanner].
  */
-data class FramePlan(val targets: List<FrameTarget>, val useIndexLookup: Boolean) {
+data class FramePlan(
+    val targets: List<FrameTarget>,
+    val useIndexLookup: Boolean,
+    val sourceFps: Double = 0.0,
+    val sourceFrameCount: Int? = null,
+) {
     val size: Int
         get() = targets.size
 }
@@ -33,14 +38,19 @@ object FramePlanner {
     fun plan(video: VideoInfo, trimStartMs: Long, trimEndMs: Long, mode: ExtractMode): FramePlan {
         val durationUs = video.durationUs
         if (durationUs <= 0L) {
-            return FramePlan(targets = emptyList(), useIndexLookup = false)
+            return FramePlan(
+                targets = emptyList(),
+                useIndexLookup = false,
+                sourceFps = video.fps,
+                sourceFrameCount = video.frameCount,
+            )
         }
 
         val startUs = (trimStartMs.coerceAtLeast(0L) * MICROS_PER_MILLI).coerceIn(0L, durationUs)
         val rawEndUs = if (trimEndMs <= 0L) durationUs else trimEndMs * MICROS_PER_MILLI
         val endUs = rawEndUs.coerceIn(startUs, durationUs)
 
-        return when (mode) {
+        val basePlan = when (mode) {
             ExtractMode.AllFrames -> planByFrameStep(video, startUs, endUs, step = 1)
 
             is ExtractMode.EveryNthFrame ->
@@ -52,6 +62,10 @@ object FramePlanner {
             is ExtractMode.FixedCount ->
                 planFixedCount(startUs, endUs, mode.count.coerceAtLeast(1))
         }
+        return basePlan.copy(
+            sourceFps = video.fps,
+            sourceFrameCount = video.frameCount,
+        )
     }
 
     private fun planByFrameStep(video: VideoInfo, startUs: Long, endUs: Long, step: Int): FramePlan {
