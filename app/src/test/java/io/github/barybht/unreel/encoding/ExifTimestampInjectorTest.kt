@@ -217,7 +217,8 @@ class ExifTimestampInjectorTest {
         buf.position(8) // Skip PNG signature
         val crc = CRC32()
         var exifPayload: ByteArray? = null
-        var chunkIndex = 0
+        var seenIhdr = false
+        var seenIdat = false
         while (buf.hasRemaining()) {
             val len = buf.int
             val typeBytes = ByteArray(4)
@@ -232,13 +233,19 @@ class ExifTimestampInjectorTest {
             crc.update(payload)
             assertEquals("CRC mismatch on PNG chunk $type", crc.value.toInt(), storedCrc)
 
-            if (type == "eXIf") {
-                assertEquals("Expected eXIf immediately after IHDR", 1, chunkIndex)
-                assertTrue("Duplicate eXIf chunk found", exifPayload == null)
-                exifPayload = payload
+            when (type) {
+                "IHDR" -> seenIhdr = true
+
+                "eXIf" -> {
+                    assertTrue("Expected eXIf after IHDR and before IDAT", seenIhdr && !seenIdat)
+                    assertTrue("Duplicate eXIf chunk found", exifPayload == null)
+                    exifPayload = payload
+                }
+
+                "IDAT" -> seenIdat = true
+
+                "IEND" -> break
             }
-            chunkIndex++
-            if (type == "IEND") break
         }
         return requireNotNull(exifPayload) { "Missing eXIf chunk in PNG" }
     }

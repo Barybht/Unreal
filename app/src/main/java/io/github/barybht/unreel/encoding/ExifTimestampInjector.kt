@@ -33,6 +33,7 @@ object ExifTimestampInjector {
     )
     private val CHUNK_IHDR = byteArrayOf(0x49, 0x48, 0x44, 0x52) // "IHDR"
     private val CHUNK_EXIF_PNG = byteArrayOf(0x65, 0x58, 0x49, 0x66) // "eXIf"
+    private val CHUNK_IDAT_PNG = byteArrayOf(0x49, 0x44, 0x41, 0x54) // "IDAT"
     private val JPEG_EXIF_PREFIX = byteArrayOf(0x45, 0x78, 0x69, 0x66, 0x00, 0x00) // "Exif\0\0"
     private val FOURCC_RIFF = byteArrayOf(0x52, 0x49, 0x46, 0x46) // "RIFF"
     private val FOURCC_WEBP = byteArrayOf(0x57, 0x45, 0x42, 0x50) // "WEBP"
@@ -305,13 +306,30 @@ object ExifTimestampInjector {
         if (!matchesBytes(bytes, 0, PNG_SIGNATURE)) return false
         if (readInt32Be(bytes, 8) != PNG_IHDR_PAYLOAD_LEN || !matchesBytes(bytes, 12, CHUNK_IHDR)) return false
 
-        // Fast path: FastPngWriter already wrote eXIf directly after IHDR with zero copy.
-        if (length >= PNG_IHDR_END_OFFSET + 8 && matchesBytes(bytes, PNG_IHDR_END_OFFSET + 4, CHUNK_EXIF_PNG)) {
-            return true
-        }
+        val insertOffset = findPngExifInsertOffset(bytes, length)
+        if (insertOffset < 0) return true
+
         val chunk = buildPngExifChunk(buildTiffPayload(epochMs, timeZone))
-        buffer.insertBytesAt(PNG_IHDR_END_OFFSET, chunk)
+        buffer.insertBytesAt(insertOffset, chunk)
         return true
+    }
+
+    /**
+     * Scans pre-`IDAT` PNG chunks after `IHDR`. Returns `-1` if an `eXIf` chunk is already present
+     * (e.g. written inline after `sRGB` by [FastPngWriter]), or the byte offset immediately before
+     * `IDAT` where a new `eXIf` chunk should be inserted.
+     */
+    private fun findPngExifInsertOffset(bytes: ByteArray, length: Int): Int {
+        var pos = PNG_IHDR_END_OFFSET
+        while (pos + PNG_CHUNK_OVERHEAD <= length) {
+            val chunkLen = readInt32Be(bytes, pos)
+            val remaining = length - pos - PNG_CHUNK_OVERHEAD
+            if (chunkLen < 0 || chunkLen > remaining) break
+            if (matchesBytes(bytes, pos + 4, CHUNK_EXIF_PNG)) return -1
+            if (matchesBytes(bytes, pos + 4, CHUNK_IDAT_PNG)) return pos
+            pos += PNG_CHUNK_OVERHEAD + chunkLen
+        }
+        return PNG_IHDR_END_OFFSET
     }
 
     private fun injectJpegInPlace(buffer: MutableEncodedBuffer, epochMs: Long, timeZone: TimeZone): Boolean {

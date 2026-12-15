@@ -666,7 +666,9 @@ class ExtractionPipelineIoTest {
         assertTrue(result.encoded)
         assertEquals(1, captured.size)
         val written = captured[0]
-        // eXIf chunk type sits immediately after 8-byte sig + 25-byte IHDR + 4-byte eXIf length = offset 37
-        assertEquals("eXIf", String(written, 37, 4, Charsets.US_ASCII))
+        // sRGB (13 bytes) sits immediately after 8-byte sig + 25-byte IHDR (type at offset 37),
+        // followed by eXIf injected before IDAT (type at offset 50).
+        assertEquals("sRGB", String(written, 37, 4, Charsets.US_ASCII))
+        assertEquals("eXIf", String(written, 50, 4, Charsets.US_ASCII))
     }
 }

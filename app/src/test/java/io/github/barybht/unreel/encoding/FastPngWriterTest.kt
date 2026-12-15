@@ -152,6 +152,7 @@ class FastPngWriterTest {
         val buf = ByteBuffer.wrap(bytes)
         buf.position(8)
         var seenIhdr = false
+        var seenSrgb = false
         var seenIend = false
         var idatChunks = 0
         val crc = CRC32()
@@ -183,6 +184,14 @@ class FastPngWriterTest {
                     assertEquals(0.toByte(), ihdr.get())
                 }
 
+                "sRGB" -> {
+                    assertTrue("sRGB chunk must appear after IHDR and before IDAT", seenIhdr && idatChunks == 0)
+                    assertTrue("Duplicate sRGB chunk", !seenSrgb)
+                    assertEquals(1, length)
+                    assertEquals(0.toByte(), payload[0]) // Perceptual intent
+                    seenSrgb = true
+                }
+
                 "IDAT" -> idatChunks++
 
                 "IEND" -> {
@@ -193,6 +202,7 @@ class FastPngWriterTest {
         }
 
         assertTrue("Missing IHDR", seenIhdr)
+        assertTrue("Missing sRGB", seenSrgb)
         assertTrue("Missing IEND", seenIend)
         assertEquals("Trailing bytes after IEND", 0, buf.remaining())
         return idatChunks

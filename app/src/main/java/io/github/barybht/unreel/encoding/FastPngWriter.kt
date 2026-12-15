@@ -13,7 +13,7 @@ import java.util.zip.Deflater
 internal class FastPngScratch(compressionLevel: Int = Deflater.BEST_SPEED) : AutoCloseable {
     val deflater = Deflater(compressionLevel)
     val crc = CRC32()
-    val headerPacket = ByteArray(FastPngWriter.SIGNATURE_AND_IHDR_BYTES).apply {
+    val headerPacket = ByteArray(FastPngWriter.HEADER_PACKET_BYTES).apply {
         System.arraycopy(FastPngWriter.PNG_SIGNATURE, 0, this, 0, FastPngWriter.PNG_SIGNATURE.size)
         val ihdrStart = FastPngWriter.PNG_SIGNATURE.size
         FastPngWriter.writeIntBe(this, ihdrStart, FastPngWriter.IHDR_LENGTH)
@@ -23,6 +23,13 @@ internal class FastPngScratch(compressionLevel: Int = Deflater.BEST_SPEED) : Aut
         this[ihdrStart + 18] = FastPngWriter.COMPRESSION_DEFLATE
         this[ihdrStart + 19] = FastPngWriter.FILTER_ADAPTIVE
         this[ihdrStart + 20] = FastPngWriter.INTERLACE_NONE
+        System.arraycopy(
+            FastPngWriter.SRGB_CHUNK,
+            0,
+            this,
+            FastPngWriter.SIGNATURE_AND_IHDR_BYTES,
+            FastPngWriter.SRGB_CHUNK.size,
+        )
     }
     val idatPacket = ByteArray(FastPngWriter.IDAT_PACKET_CAPACITY).apply {
         System.arraycopy(FastPngWriter.TYPE_IDAT, 0, this, 4, 4)
@@ -83,6 +90,23 @@ internal object FastPngWriter {
     )
     val TYPE_IHDR = byteArrayOf(0x49, 0x48, 0x44, 0x52) // "IHDR"
     val TYPE_IDAT = byteArrayOf(0x49, 0x44, 0x41, 0x54) // "IDAT"
+
+    /** Standard 13-byte PNG `sRGB` chunk (Perceptual rendering intent = 0, CRC = 0xAECE1CE9). */
+    val SRGB_CHUNK = byteArrayOf(
+        0x00,
+        0x00,
+        0x00,
+        0x01,
+        0x73,
+        0x52,
+        0x47,
+        0x42,
+        0x00,
+        0xAE.toByte(),
+        0xCE.toByte(),
+        0x1C,
+        0xE9.toByte(),
+    )
     private val IEND_CHUNK = byteArrayOf(
         0x00,
         0x00,
@@ -110,6 +134,7 @@ internal object FastPngWriter {
     private const val CHUNK_CRC_BYTES = 4
     private const val CHUNK_OVERHEAD_BYTES = CHUNK_HEADER_BYTES + CHUNK_CRC_BYTES
     const val SIGNATURE_AND_IHDR_BYTES = 8 + CHUNK_OVERHEAD_BYTES + IHDR_LENGTH
+    const val HEADER_PACKET_BYTES = SIGNATURE_AND_IHDR_BYTES + 13
     private const val RGB_BYTES_PER_PIXEL = 3
     private const val MAX_STRIP_PIXELS = 65_536
     private const val IDAT_PAYLOAD_SIZE = 128 * 1024
@@ -242,7 +267,7 @@ internal object FastPngWriter {
         scratch.crc.reset()
         scratch.crc.update(packet, ihdrStart + 4, 4 + IHDR_LENGTH)
         writeIntBe(packet, ihdrStart + CHUNK_HEADER_BYTES + IHDR_LENGTH, scratch.crc.value.toInt())
-        out.write(packet, 0, SIGNATURE_AND_IHDR_BYTES)
+        out.write(packet, 0, HEADER_PACKET_BYTES)
     }
 
     private fun filterSubRgb(argb: IntArray, width: Int, rows: Int, out: ByteArray): Int {
