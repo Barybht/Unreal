@@ -1,71 +1,86 @@
-# Unreel
+<div align="center">
+  <img src="docs/icon.svg" alt="Unreel" width="96" height="96">
+  <h1>Unreel</h1>
+  <p>Extract full-resolution frames from any video on Android, completely offline.</p>
 
-[![Android CI](https://github.com/Barybht/Unreal/actions/workflows/android-ci.yml/badge.svg)](https://github.com/Barybht/Unreal/actions/workflows/android-ci.yml)
-[![Latest Release](https://img.shields.io/github/v/release/Barybht/Unreal)](https://github.com/Barybht/Unreal/releases/latest)
-[![Android](https://img.shields.io/badge/Android-10%2B%20(API%2029%2B)-3DDC84?logo=android&logoColor=white)](https://developer.android.com/)
-[![License: GPL-3.0-or-later](https://img.shields.io/badge/License-GPL--3.0--or--later-blue.svg)](LICENSE)
+  <p>
+    <a href="https://github.com/Barybht/Unreal/releases/latest"><img src="https://img.shields.io/github/v/release/Barybht/Unreal?style=flat-square&label=release&color=DF4610" alt="Latest release"></a>
+    <a href="https://github.com/Barybht/Unreal/actions/workflows/android-ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Barybht/Unreal/android-ci.yml?branch=main&style=flat-square&label=build" alt="Android CI"></a>
+    <img src="https://img.shields.io/badge/android-10%2B-2E9E5B?style=flat-square" alt="Android 10+">
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-555555?style=flat-square" alt="GPL-3.0-or-later"></a>
+  </p>
 
-**Pull every frame out of any video.**
+  <p>
+    <a href="#download">Download</a> &middot;
+    <a href="#features">Features</a> &middot;
+    <a href="#building">Building</a> &middot;
+    <a href="docs/ARCHITECTURE.md">Architecture</a>
+  </p>
+</div>
 
-Unreel is a fast, 100% offline, open-source Android app for extracting crisp, full-resolution frames from any video. Built with Kotlin, Jetpack Compose, and Material 3 Expressive — with zero internet permission, zero native libraries, and a ~2.5 MB R8 release APK.
+---
 
-## Features
-
-- **100% Offline & Private** — `android.permission.INTERNET` is intentionally never declared and is enforced automatically in CI. No ads, no analytics, and no tracking.
-- **Seamless Video Input** — Pick clips via the Android Photo Picker, or send videos straight from other apps via **Share → Unreel** or **Open with → Unreel**.
-- **Flexible Extraction Modes** — Trim start/end range and choose from **All frames**, **Every N frames**, **Interval (every N seconds)**, or **Fixed count**, with resolution scaling and a live frame count and storage estimate.
-- **Lossless & Lossy Output** — Export as **PNG** (lossless sRGB), **JPEG**, or **WebP** (lossy or WebP 100 lossless) using Small / Balanced / High / Max presets or a custom quality slider.
-- **Fast Hardware-Accelerated Pipeline** — Sequential `MediaExtractor` + `MediaCodec` + offscreen `highp` OpenGL ES 2.0 rendering (with automatic fallback to `MediaMetadataRetriever` for sparse plans), paired with a pure-Kotlin `FastPngWriter`, pooled bitmaps, and decoupled concurrent encoding and MediaStore I/O.
-- **Browse First or Save Directly** — Extract thumbnails first to inspect and pick the exact frames you want, or tap **Save all** to write full-resolution frames directly to `Pictures/Unreel` with frame order preserved via in-memory EXIF timestamps.
-- **Selection, Viewer & Export** — Results grid with tap and long-press drag selection, **Select all**, **Invert**, and **Every Nth**; full-screen pinch-to-zoom frame viewer with scrubber and ±1 frame stepping; gallery save with **Undo**, uncompressed **ZIP** export to `Downloads`, and direct **Share**.
-- **Background Progress** — Foreground service notification keeps long extractions running reliably with live progress.
+Unreel uses Android's built-in `MediaCodec` and OpenGL ES 2.0 instead of bundling FFmpeg, never declares the `INTERNET` permission, and weighs about 2.5 MB.
 
 ## Download
 
-Download the latest signed APK from [GitHub Releases](https://github.com/Barybht/Unreal/releases/latest).
+Grab the latest signed APK from [Releases](https://github.com/Barybht/Unreal/releases/latest) (Android 10 / API 29 or newer).
 
-Each release includes:
-- `unreel-v<version>.apk` — signed, R8-minified release APK (Android 10 / API 29+)
-- `unreel-v<version>.apk.sha256` — SHA-256 checksum for verifying the download (`sha256sum -c unreel-v<version>.apk.sha256`)
+Each release includes a `.sha256` file to verify the APK:
 
-### Official Signing Certificate
+```bash
+sha256sum -c unreel-v1.0.apk.sha256
+```
 
-Official release APKs from this repository are signed with:
+<details>
+<summary>Signing certificate fingerprint</summary>
 
 ```text
 SHA-256: CC:2C:73:65:F1:AD:D9:A2:EA:97:B2:20:76:58:67:82:0F:29:81:61:FD:DA:DE:A2:E9:66:49:AE:E9:EF:DE:A9
 ```
 
-## Architecture & Tech Stack
+</details>
 
-- **Language & UI:** Kotlin, Jetpack Compose, Material 3 Expressive (`io.github.barybht.unreel`)
-- **Minimum / Target SDK:** Android 10 (API 29) – Android 17 (API 37)
-- **Runtime Dependencies:** AndroidX and Kotlin Coroutines only — no DI framework, no navigation library, and no native/FFmpeg binaries
-- **Details:** See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for package layout, pipeline design, and automated architecture guardrails.
+## Features
 
-## Building from Source
+- Pick videos with the Android Photo Picker, or send them straight from another app via Share or Open with.
+- Trim start and end times before extracting, with a live estimate of frame count and output size.
+- Four extraction modes: every frame, every Nth frame, fixed time interval, or an evenly spaced fixed count.
+- Export as lossless PNG, JPEG, or WebP (lossy or lossless at quality 100), with quality presets, a custom slider, and resolution scaling.
+- Browse thumbnails first and pick the frames you want, or save all full-resolution frames directly to `Pictures/Unreel` in frame order.
+- Drag-select, select all, invert, or pick every Nth frame in the results grid.
+- Full-screen frame viewer with pinch-to-zoom, scrubbing, and single-frame stepping.
+- Export selected frames to the gallery (with Undo), as an uncompressed ZIP in `Downloads`, or through the Android share sheet.
+- Runs long extractions in a foreground service with a progress notification.
+- Fully offline: no internet permission, ads, analytics, or closed-source libraries.
 
-### Prerequisites
+## How it works
 
-- **JDK 21** (Temurin recommended)
-- **Android SDK** with `platform-tools`, `platforms;android-37.1`, and `build-tools;37.0.0`
+Unreel is a single-module Kotlin and Jetpack Compose app with no DI framework, no navigation library, and no native binaries.
 
-### Commands
+For dense extractions it decodes sequentially through `MediaExtractor`, `MediaCodec`, and an offscreen OpenGL ES 2.0 renderer, skipping unwanted frames without reading them back and falling back to `MediaMetadataRetriever` for sparse plans. Encoding runs concurrently across worker threads (including a pure-Kotlin PNG writer) while MediaStore writes stay bounded to keep memory usage predictable.
+
+For the package map and build guardrails, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+## Building
+
+Requires JDK 21 and the Android SDK (`platform-tools`, `platforms;android-37.1`, `build-tools;37.0.0`).
 
 ```bash
-# Run full quality gate (Spotless, detekt, architecture rules, Android Lint, unit tests, Kover)
+# Formatting, detekt, architecture rules, lint, and unit tests
 ./gradlew check
 
-# Build debug APK
+# Debug APK
 ./gradlew assembleDebug
 
-# Build release APK (R8) and verify the 5 MB size budget
+# Release APK (R8) + 5 MB size check
 ./gradlew :app:assembleRelease :app:reportReleaseApkSize
 ```
 
-### Signed Release Builds
+<details>
+<summary>Signed release builds</summary>
 
-Provide your signing keystore via environment variables before running `assembleRelease`:
+Export your keystore variables before running `assembleRelease`:
 
 ```bash
 export SIGNING_KEYSTORE_PATH=/path/to/unreel-release.jks
@@ -75,14 +90,12 @@ export SIGNING_KEY_PASSWORD=...
 ./gradlew :app:assembleRelease :app:reportReleaseApkSize
 ```
 
-On GitHub Actions, pushing a `v*` tag runs the full CI pipeline (`debug-and-tests`, `release-build`, `release-lint`), verifies the APK signature with `apksigner`, and automatically publishes a GitHub Release with the signed APK and `.sha256` checksum.
+</details>
 
 ## Contributing
 
-Contributions and bug reports are welcome! Please read [CONTRIBUTING.md](CONTRIBUTING.md) and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md), and run `./gradlew check` before opening a pull request.
-
-See [CHANGELOG.md](CHANGELOG.md) for release history.
+Bug reports and pull requests are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for local checks and conventions, and [CHANGELOG.md](CHANGELOG.md) for release notes.
 
 ## License
 
-Unreel is licensed under the **GNU General Public License v3.0 or later (GPL-3.0-or-later)**. See [LICENSE](LICENSE) for full details.
+[GNU General Public License v3.0 or later](LICENSE).

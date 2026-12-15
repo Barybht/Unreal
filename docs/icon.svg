@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="96" height="96" viewBox="18 18 72 72">
+  <defs>
+    <clipPath id="icon-clip">
+      <rect x="18" y="18" width="72" height="72" rx="16" ry="16" />
+    </clipPath>
+    <radialGradient id="bg-grad" cx="62" cy="46" r="54" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#311D15" />
+      <stop offset="58%" stop-color="#1B110E" />
+      <stop offset="100%" stop-color="#110A08" />
+    </radialGradient>
+    <linearGradient id="film-grad" x1="29" y1="38" x2="61" y2="78" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#C74B1B" />
+      <stop offset="100%" stop-color="#80290A" />
+    </linearGradient>
+    <linearGradient id="card-grad" x1="43" y1="30" x2="79" y2="66" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFBF8" />
+      <stop offset="100%" stop-color="#F6E2D7" />
+    </linearGradient>
+    <linearGradient id="sky-grad" x1="47" y1="34" x2="75" y2="60.5" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FF9A6E" />
+      <stop offset="52%" stop-color="#FF6B35" />
+      <stop offset="100%" stop-color="#DF4610" />
+    </linearGradient>
+    <linearGradient id="hill-grad" x1="47" y1="45" x2="75" y2="60.5" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#9A2A06" />
+      <stop offset="100%" stop-color="#6B1B03" />
+    </linearGradient>
+  </defs>
+
+  <g clip-path="url(#icon-clip)">
+    <rect x="0" y="0" width="108" height="108" fill="url(#bg-grad)" />
+
+    <path
+      fill="url(#film-grad)"
+      fill-rule="evenodd"
+      d="M36,38 H39.64 L41.35,59.58 A10.5,10.5 0 0,0 52.64,69.23 L61,68.57 V71 A7,7 0 0,1 54,78 H36 A7,7 0 0,1 29,71 V45 A7,7 0 0,1 36,38 Z M34.45,44.2 h0.6 a1.6,1.6 0 0,1 1.6,1.6 v2.4 a1.6,1.6 0 0,1 -1.6,1.6 h-0.6 a1.6,1.6 0 0,1 -1.6,-1.6 v-2.4 a1.6,1.6 0 0,1 1.6,-1.6 Z M34.45,55.2 h0.6 a1.6,1.6 0 0,1 1.6,1.6 v2.4 a1.6,1.6 0 0,1 -1.6,1.6 h-0.6 a1.6,1.6 0 0,1 -1.6,-1.6 v-2.4 a1.6,1.6 0 0,1 1.6,-1.6 Z M34.45,66.2 h0.6 a1.6,1.6 0 0,1 1.6,1.6 v2.4 a1.6,1.6 0 0,1 -1.6,1.6 h-0.6 a1.6,1.6 0 0,1 -1.6,-1.6 v-2.4 a1.6,1.6 0 0,1 1.6,-1.6 Z" />
+
+    <g transform="rotate(-4.5 61 48)">
+      <path
+        fill="url(#card-grad)"
+        d="M51,30 H71 A8,8 0 0,1 79,38 V58 A8,8 0 0,1 71,66 H51 A8,8 0 0,1 43,58 V38 A8,8 0 0,1 51,30 Z" />
+      <path
+        fill="url(#sky-grad)"
+        d="M51.5,34 H70.5 A4.5,4.5 0 0,1 75,38.5 V56 A4.5,4.5 0 0,1 70.5,60.5 H51.5 A4.5,4.5 0 0,1 47,56 V38.5 A4.5,4.5 0 0,1 51.5,34 Z" />
+      <path
+        fill="#FFF3EC"
+        d="M53.8,38.4 A3,3 0 1,0 53.8,44.4 A3,3 0 1,0 53.8,38.4 Z" />
+      <path
+        fill="url(#hill-grad)"
+        fill-opacity="0.72"
+        d="M47,54.8 L55.6,47.0 Q57.5,45.3 59.4,47.0 L63.9,51.1 L67.2,48.3 Q68.9,46.9 70.6,48.4 L75,52.4 V56 A4.5,4.5 0 0,1 70.5,60.5 H51.5 A4.5,4.5 0 0,1 47,56 Z" />
+    </g>
+
+    <rect x="18.5" y="18.5" width="71" height="71" rx="15.5" ry="15.5" fill="none" stroke="#FFFFFF" stroke-opacity="0.08" stroke-width="1" />
+  </g>
+</svg>
