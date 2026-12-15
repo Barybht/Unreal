@@ -17,6 +17,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.MediaStore
+import android.provider.Settings
 import android.view.View
 import android.view.animation.PathInterpolator
 import androidx.activity.ComponentActivity
@@ -24,7 +25,6 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.fadeIn
@@ -45,6 +45,7 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
@@ -57,9 +58,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.core.net.toUri
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigationevent.NavigationEventInfo
@@ -68,9 +73,12 @@ import androidx.navigationevent.compose.rememberNavigationEventState
 import io.github.barybht.unreel.core.DiagnosticsBuilder
 import io.github.barybht.unreel.core.PerfLogStore
 import io.github.barybht.unreel.core.UiText
+import io.github.barybht.unreel.storage.VideoLibraryAccess
 import io.github.barybht.unreel.ui.error.ErrorScreen
 import io.github.barybht.unreel.ui.extracting.ExtractingScreen
 import io.github.barybht.unreel.ui.home.HomeScreen
+import io.github.barybht.unreel.ui.picker.VideoPickerSheet
+import io.github.barybht.unreel.ui.picker.VideoPickerViewModel
 import io.github.barybht.unreel.ui.results.ResultsScreen
 import io.github.barybht.unreel.ui.session.SessionEffect
 import io.github.barybht.unreel.ui.session.SessionEvent
@@ -91,7 +99,7 @@ import java.time.Instant
 import android.graphics.Color as AndroidColor
 
 /**
- * Single-Activity host enabling edge-to-edge, handling Share/View video intents, Photo Picker,
+ * Single-Activity host enabling edge-to-edge, handling Share/View video intents, video picker,
  * and Predictive Back via NavigationEvent.
  */
 class MainActivity : ComponentActivity() {
@@ -116,6 +124,9 @@ class MainActivity : ComponentActivity() {
             val sessionViewModel: SessionViewModel = viewModel(
                 factory = container.sessionViewModelFactory(),
             )
+            val videoPickerViewModel: VideoPickerViewModel = viewModel(
+                factory = container.videoPickerViewModelFactory(),
+            )
             val userSettings by sessionViewModel.settings.collectAsStateWithLifecycle()
             val darkTheme = resolveDarkTheme(userSettings.themeMode)
             val appliedDarkTheme = remember { DarkThemeTracker() }
@@ -136,6 +147,7 @@ class MainActivity : ComponentActivity() {
             UnreelTheme(themeMode = userSettings.themeMode) {
                 UnreelAppRoot(
                     viewModel = sessionViewModel,
+                    videoPickerViewModel = videoPickerViewModel,
                     incomingVideoUri = incomingVideoUri,
                     onConsumeIncomingVideo = { incomingVideoUri = null },
                 )
@@ -245,26 +257,46 @@ private data class ActiveSnackbarActions(val canOpenPhotos: Boolean = false, val
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
-private fun UnreelAppRoot(viewModel: SessionViewModel, incomingVideoUri: String?, onConsumeIncomingVideo: () -> Unit) {
+private fun UnreelAppRoot(
+    viewModel: SessionViewModel,
+    videoPickerViewModel: VideoPickerViewModel,
+    incomingVideoUri: String?,
+    onConsumeIncomingVideo: () -> Unit,
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val state by viewModel.state.collectAsStateWithLifecycle()
     val poster by viewModel.poster.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val settingsOpen by viewModel.settingsOpen.collectAsStateWithLifecycle()
+    val videoPickerState by videoPickerViewModel.state.collectAsStateWithLifecycle()
     val cacheSizeBytes by viewModel.cacheSizeBytes.collectAsStateWithLifecycle()
 
     val snackbarHostState = remember { SnackbarHostState() }
     var snackbarActions by remember { mutableStateOf(ActiveSnackbarActions()) }
     var pendingNotificationAction by remember { mutableStateOf<(() -> Unit)?>(null) }
     var notificationPermissionPrompted by rememberSaveable { mutableStateOf(false) }
+    var videoPermissionPrompted by rememberSaveable { mutableStateOf(false) }
+    var videoPermissionPermanentlyDenied by rememberSaveable { mutableStateOf(false) }
 
-    val videoPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickVisualMedia(),
+    val documentVideoPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
     ) { uri ->
         if (uri != null) {
+            videoPickerViewModel.close()
             viewModel.onVideoPicked(uri.toString())
         }
+    }
+
+    val videoPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions(),
+    ) { _ ->
+        val access = videoPickerViewModel.currentAccess()
+        val activity = context as? ComponentActivity
+        videoPermissionPermanentlyDenied = access == VideoLibraryAccess.DENIED &&
+            activity != null &&
+            !ActivityCompat.shouldShowRequestPermissionRationale(activity, primaryVideoPermission())
+        videoPickerViewModel.open()
     }
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
@@ -277,7 +309,27 @@ private fun UnreelAppRoot(viewModel: SessionViewModel, incomingVideoUri: String?
     }
 
     val launchVideoPicker = {
-        videoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly))
+        val access = videoPickerViewModel.currentAccess()
+        if (access != VideoLibraryAccess.DENIED || videoPermissionPrompted) {
+            videoPickerViewModel.open()
+        } else {
+            videoPermissionPrompted = true
+            videoPermissionLauncher.launch(videoLibraryPermissions())
+        }
+    }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, videoPickerState.isOpen) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME && videoPickerState.isOpen) {
+                if (videoPickerViewModel.currentAccess() != VideoLibraryAccess.DENIED) {
+                    videoPermissionPermanentlyDenied = false
+                }
+                videoPickerViewModel.refresh()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     val runWithNotificationPermission: (() -> Unit) -> Unit = { action ->
@@ -298,6 +350,7 @@ private fun UnreelAppRoot(viewModel: SessionViewModel, incomingVideoUri: String?
 
     LaunchedEffect(incomingVideoUri) {
         if (incomingVideoUri != null) {
+            videoPickerViewModel.close()
             viewModel.onVideoPicked(incomingVideoUri)
             onConsumeIncomingVideo()
         }
@@ -337,12 +390,12 @@ private fun UnreelAppRoot(viewModel: SessionViewModel, incomingVideoUri: String?
     val backNavState = rememberNavigationEventState(currentInfo = NavigationEventInfo.None)
     NavigationBackHandler(
         state = backNavState,
-        isBackEnabled = state !is SessionState.Idle || settingsOpen,
+        isBackEnabled = state !is SessionState.Idle || settingsOpen || videoPickerState.isOpen,
         onBackCompleted = {
-            if (settingsOpen) {
-                viewModel.onCloseSettings()
-            } else {
-                viewModel.onNavigateBack()
+            when {
+                settingsOpen -> viewModel.onCloseSettings()
+                videoPickerState.isOpen -> videoPickerViewModel.close()
+                else -> viewModel.onNavigateBack()
             }
         },
     )
@@ -544,6 +597,24 @@ private fun UnreelAppRoot(viewModel: SessionViewModel, incomingVideoUri: String?
     val diagnosticsCopiedMessage = stringResource(R.string.snackbar_diagnostics_copied)
     val sourceRepoUrl = stringResource(R.string.about_source_url)
 
+    VideoPickerSheet(
+        state = videoPickerState,
+        permanentlyDenied = videoPermissionPermanentlyDenied,
+        loadThumbnail = videoPickerViewModel::loadThumbnail,
+        onSelectFolder = videoPickerViewModel::selectFolder,
+        onSelectVideo = { uriString ->
+            videoPickerViewModel.close()
+            viewModel.onVideoPicked(uriString)
+        },
+        onBrowseFiles = { documentVideoPicker.launch(arrayOf("video/*")) },
+        onRequestPermission = {
+            videoPermissionPrompted = true
+            videoPermissionLauncher.launch(videoLibraryPermissions())
+        },
+        onOpenAppSettings = { openAppSettings(context) },
+        onDismiss = videoPickerViewModel::close,
+    )
+
     SettingsSheet(
         open = settingsOpen,
         settings = settings,
@@ -672,4 +743,30 @@ private suspend fun sharePerfLogTextFile(context: Context) {
     }
     val chooser = Intent.createChooser(intent, context.getString(R.string.share_perf_log_chooser_title))
     runCatching { context.startActivity(chooser) }
+}
+
+private fun videoLibraryPermissions(): Array<String> = when {
+    Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE -> arrayOf(
+        Manifest.permission.READ_MEDIA_VIDEO,
+        Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED,
+    )
+
+    Build.VERSION.SDK_INT == Build.VERSION_CODES.TIRAMISU -> arrayOf(
+        Manifest.permission.READ_MEDIA_VIDEO,
+    )
+
+    else -> arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
+}
+
+private fun primaryVideoPermission(): String = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+    Manifest.permission.READ_MEDIA_VIDEO
+} else {
+    Manifest.permission.READ_EXTERNAL_STORAGE
+}
+
+private fun openAppSettings(context: Context) {
+    val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+        data = Uri.fromParts("package", context.packageName, null)
+    }
+    runCatching { context.startActivity(intent) }
 }

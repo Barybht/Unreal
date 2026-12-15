@@ -22,6 +22,43 @@
     <!-- Accessibility description for the Home screen Settings icon button -->
     <string name="cd_open_settings">Open settings</string>
 
+    <!-- In-app video picker sheet -->
+    <!-- Sheet header title when browsing device videos -->
+    <string name="video_picker_title">Choose video</string>
+    <!-- Compact button in video picker to open the system file picker -->
+    <string name="video_picker_browse_files">Browse files</string>
+    <!-- Header subtitle showing visible video count: %1$s = formatted count -->
+    <plurals name="video_picker_count">
+        <item quantity="one">%1$s video</item>
+        <item quantity="other">%1$s videos</item>
+    </plurals>
+    <!-- Folder filter chip for all videos: %1$s = formatted count -->
+    <string name="video_picker_folder_all">All (%1$s)</string>
+    <!-- Folder filter chip for a single folder: %1$s = folder name, %2$s = formatted count -->
+    <string name="video_picker_folder_item">%1$s (%2$s)</string>
+    <!-- Fallback folder name when bucket display name is unavailable -->
+    <string name="video_picker_unknown_folder">Other</string>
+    <!-- Notice shown when Android 14+ partial media access is granted -->
+    <string name="video_picker_partial_notice">Showing selected videos only. Allow all to see every folder.</string>
+    <!-- Action inside partial access notice to manage or expand video access -->
+    <string name="video_picker_manage_access">Manage</string>
+    <!-- Permission card title when video access is denied -->
+    <string name="video_picker_permission_title">Allow access to your videos</string>
+    <!-- Permission card explanation body -->
+    <string name="video_picker_permission_body">Grant video access so Unreel can show all folders like Camera, Downloads, and messaging apps—or browse files directly.</string>
+    <!-- Primary button to request video read permission -->
+    <string name="video_picker_allow_access">Allow access</string>
+    <!-- Primary button to open Android app settings when permission must be enabled manually -->
+    <string name="video_picker_open_settings">Open settings</string>
+    <!-- Empty state title when MediaStore returns no videos -->
+    <string name="video_picker_empty_title">No videos found</string>
+    <!-- Empty state body when MediaStore returns no videos -->
+    <string name="video_picker_empty_body">No indexed videos were found in your device library. You can still browse files directly.</string>
+    <!-- Accessibility description for a video picker tile without duration: %1$s = filename, %2$s = folder -->
+    <string name="cd_video_picker_tile">%1$s, %2$s</string>
+    <!-- Accessibility description for a video picker tile with duration: %1$s = filename, %2$s = folder, %3$s = duration -->
+    <string name="cd_video_picker_tile_with_duration">%1$s, %2$s, %3$s</string>
+
     <!-- Common navigation & actions -->
     <!-- Content description for navigating back -->
     <string name="cd_navigate_back">Navigate back</string>

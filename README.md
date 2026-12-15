@@ -43,7 +43,7 @@ SHA-256: CC:2C:73:65:F1:AD:D9:A2:EA:97:B2:20:76:58:67:82:0F:29:81:61:FD:DA:DE:A2
 
 ## Features
 
-- Pick videos with the Android Photo Picker, or send them straight from another app via Share or Open with.
+- Pick videos from an in-app gallery across all device folders (or browse files directly), or send them straight from another app via Share or Open with.
 - Trim start and end times before extracting, with a live estimate of frame count and output size.
 - Four extraction modes: every frame, every Nth frame, fixed time interval, or an evenly spaced fixed count.
 - Export as lossless PNG, JPEG, or WebP (lossy or lossless at quality 100), with quality presets, a custom slider, and resolution scaling.

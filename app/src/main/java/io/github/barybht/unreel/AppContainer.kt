@@ -27,8 +27,11 @@ import io.github.barybht.unreel.storage.DeviceEnvironment
 import io.github.barybht.unreel.storage.ForegroundWorkController
 import io.github.barybht.unreel.storage.FrameSaver
 import io.github.barybht.unreel.storage.MediaStoreSaver
+import io.github.barybht.unreel.storage.MediaStoreVideoLibraryRepository
 import io.github.barybht.unreel.storage.ThumbCache
+import io.github.barybht.unreel.storage.VideoLibraryRepository
 import io.github.barybht.unreel.storage.ZipExporter
+import io.github.barybht.unreel.ui.picker.VideoPickerViewModel
 import io.github.barybht.unreel.ui.session.SessionViewModel
 
 /**
@@ -69,6 +72,8 @@ class AppContainer(appContext: Context) {
 
     val mediaStoreSaver: FrameSaver = MediaStoreSaver(context, dispatchers, logger)
     val zipExporter: FrameSaver = ZipExporter(context, dispatchers, logger)
+    val videoLibraryRepository: VideoLibraryRepository =
+        MediaStoreVideoLibraryRepository(context, dispatchers, logger)
 
     fun sessionViewModelFactory(): SessionViewModel.Factory = SessionViewModel.Factory {
         SessionViewModel(
@@ -81,6 +86,13 @@ class AppContainer(appContext: Context) {
             deviceEnvironment = deviceEnvironment,
             foregroundWorkController = foregroundWorkController,
             crashRecorder = crashRecorder,
+            dispatchers = dispatchers,
+        )
+    }
+
+    fun videoPickerViewModelFactory(): VideoPickerViewModel.Factory = VideoPickerViewModel.Factory {
+        VideoPickerViewModel(
+            repository = videoLibraryRepository,
             dispatchers = dispatchers,
         )
     }

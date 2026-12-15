@@ -19,9 +19,9 @@ SessionViewModel
 - `core/`: small shared types (`UiText`, `ExtractError`, `DispatcherProvider`, `Clock`, `Logger`, `TimeFormatting`, `DiagnosticsBuilder`, and debug-only `PerfLogStore`).
 - `engine/`: video metadata reading, `FramePlanner`, `SizeEstimator`, `FilenameBuilder`, `SelectionReducer`, `FrameSource`, `AdaptiveFrameSource`, `MediaCodecFrameSource`, `MediaCodecVideoDecoder`, `MediaCodecSelector`, `EglFrameRenderer`, `SequentialFrameMatcher`, `FrameSourceRouting`, `RetrieverFrameSource`, `PipelineSizing`, `BitmapPool`, and `ExtractionPipeline`.
 - `encoding/`: `ImageFormat`, `QualityMapper`, `ImageEncoder`/`EncoderSession`, pure-Kotlin `FastPngWriter`, and the PNG/JPEG/WebP encoders.
-- `storage/`: `FrameSaver`/`FrameSaveSession`, concurrent streaming `MediaStoreSaver`, `ZipExporter`, `ThumbCache`, `DeviceEnvironment`, and `ExtractionForegroundService`.
+- `storage/`: `FrameSaver`/`FrameSaveSession`, concurrent streaming `MediaStoreSaver`, `ZipExporter`, `ThumbCache`, `VideoLibraryRepository`, `DeviceEnvironment`, and `ExtractionForegroundService`.
 - `settings/`: `Prefs` interface and `SharedPrefsStore`.
-- `ui/`: theme and spacing tokens, thin wrappers around Material 3 Expressive components (`ui/components/`), the single state machine (`ui/session/`), and the screens (`home`, `setup`, `extracting`, `results`, `viewer`, `settings`, `error`).
+- `ui/`: theme and spacing tokens, thin wrappers around Material 3 Expressive components (`ui/components/`), the single state machine (`ui/session/`), and the screens (`home`, `picker`, `setup`, `extracting`, `results`, `viewer`, `settings`, `error`).
 
 ## Extraction pipeline
 
