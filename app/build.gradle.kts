@@ -30,7 +30,7 @@ android {
         minSdk = 29
         targetSdk = 37
         versionCode = 1
-        versionName = "0.1.0"
+        versionName = "1.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -39,20 +39,23 @@ android {
         localeFilters += listOf("en")
     }
 
-    val keystorePath = System.getenv("UNREEL_KEYSTORE_PATH")
-    val keystorePassword = System.getenv("UNREEL_KEYSTORE_PASSWORD")
-    val keyAliasName = System.getenv("UNREEL_KEY_ALIAS")
-    val keyPasswordValue = System.getenv("UNREEL_KEY_PASSWORD")
+    fun envOrNull(vararg names: String): String? =
+        names.firstNotNullOfOrNull { System.getenv(it)?.takeIf(String::isNotBlank) }
+
+    val keystorePath = envOrNull("SIGNING_KEYSTORE_PATH", "UNREEL_KEYSTORE_PATH")
+    val keystorePassword = envOrNull("SIGNING_KEYSTORE_PASSWORD", "UNREEL_KEYSTORE_PASSWORD")
+    val keyAliasName = envOrNull("SIGNING_KEY_ALIAS", "UNREEL_KEY_ALIAS")
+    val keyPasswordValue = envOrNull("SIGNING_KEY_PASSWORD", "UNREEL_KEY_PASSWORD")
     val hasReleaseSigning =
-        !keystorePath.isNullOrBlank() &&
-            !keystorePassword.isNullOrBlank() &&
-            !keyAliasName.isNullOrBlank() &&
-            !keyPasswordValue.isNullOrBlank()
+        keystorePath != null &&
+            keystorePassword != null &&
+            keyAliasName != null &&
+            keyPasswordValue != null
 
     if (hasReleaseSigning) {
         signingConfigs {
             create("release") {
-                storeFile = file(keystorePath!!)
+                storeFile = file(keystorePath)
                 storePassword = keystorePassword
                 keyAlias = keyAliasName
                 keyPassword = keyPasswordValue
@@ -294,7 +297,8 @@ tasks.register("reportReleaseApkSize") {
     mustRunAfter("assembleRelease")
     doLast {
         val apkDir = layout.buildDirectory.dir("outputs/apk/release").get().asFile
-        val apk = apkDir.listFiles()?.firstOrNull { it.extension == "apk" }
+        val apkFiles = apkDir.listFiles()?.filter { it.extension == "apk" }.orEmpty()
+        val apk = apkFiles.firstOrNull { it.name == "app-release.apk" } ?: apkFiles.firstOrNull()
         if (apk == null) {
             logger.lifecycle("No release APK found in ${apkDir.path}. Run :app:assembleRelease first.")
         } else {
