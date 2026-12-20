@@ -5,7 +5,6 @@ package io.github.barybht.unreel.ui.components
 import android.graphics.Bitmap
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -88,19 +87,10 @@ fun FrameThumbTile(
     } else {
         MaterialTheme.colorScheme.surfaceContainerLowest
     }
-    val border = if (selectedNow) {
-        BorderStroke(
-            SELECTED_RING_WIDTH,
-            MaterialTheme.colorScheme.primary.copy(alpha = SELECTED_RING_ALPHA),
-        )
-    } else {
-        BorderStroke(UNSELECTED_RING_WIDTH, MaterialTheme.colorScheme.outlineVariant)
-    }
 
     Surface(
         shape = OUTER_TILE_SHAPE,
         color = containerColor,
-        border = border,
         modifier = modifier
             .aspectRatio(1f)
             .semantics(mergeDescendants = true) {
@@ -188,22 +178,19 @@ private fun SelectionCheckBadge(selected: Boolean, modifier: Modifier = Modifier
         } else {
             MediaOverlayTokens.unselectedCheckBg
         },
-        border = if (selected) {
-            null
-        } else {
-            BorderStroke(UNSELECTED_BADGE_BORDER_WIDTH, MediaOverlayTokens.unselectedCheckBorder)
-        },
         modifier = modifier.size(CHECK_BADGE_SIZE),
     ) {
-        if (selected) {
-            Box(contentAlignment = Alignment.Center) {
-                Icon(
-                    painter = painterResource(R.drawable.ic_check),
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onPrimary,
-                    modifier = Modifier.size(CHECK_ICON_SIZE),
-                )
-            }
+        Box(contentAlignment = Alignment.Center) {
+            Icon(
+                painter = painterResource(R.drawable.ic_check),
+                contentDescription = null,
+                tint = if (selected) {
+                    MaterialTheme.colorScheme.onPrimary
+                } else {
+                    MediaOverlayTokens.mutedInk.copy(alpha = UNSELECTED_CHECK_ALPHA)
+                },
+                modifier = Modifier.size(CHECK_ICON_SIZE),
+            )
         }
     }
 }
@@ -217,15 +204,12 @@ private val THUMB_SCRIM_BRUSH = Brush.verticalGradient(
         MediaOverlayTokens.thumbScrimBottom,
     ),
 )
-private val SELECTED_RING_WIDTH = 1.5.dp
-private val UNSELECTED_RING_WIDTH = 1.dp
 private val CHECK_BADGE_SIZE = 24.dp
 private val CHECK_ICON_SIZE = 15.dp
 private val CHECK_BADGE_INSET = 6.dp
 private val LABEL_BOTTOM_PADDING = 6.dp
-private val UNSELECTED_BADGE_BORDER_WIDTH = 1.5.dp
 private const val SELECTED_IMAGE_SCALE = 0.89f
-private const val SELECTED_RING_ALPHA = 0.72f
+private const val UNSELECTED_CHECK_ALPHA = 0.65f
 
 @UnreelPreviews
 @Composable

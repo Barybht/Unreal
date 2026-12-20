@@ -602,6 +602,8 @@ private fun UnreelAppRoot(
         permanentlyDenied = videoPermissionPermanentlyDenied,
         loadThumbnail = videoPickerViewModel::loadThumbnail,
         onSelectFolder = videoPickerViewModel::selectFolder,
+        onSearchQueryChanged = videoPickerViewModel::setSearchQuery,
+        onSelectSortOrder = videoPickerViewModel::selectSortOrder,
         onSelectVideo = { uriString ->
             videoPickerViewModel.close()
             viewModel.onVideoPicked(uriString)

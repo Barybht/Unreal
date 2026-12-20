@@ -52,13 +52,26 @@ android {
             keyAliasName != null &&
             keyPasswordValue != null
 
-    if (hasReleaseSigning) {
+    val debugKeystoreFile = file("${rootDir}/debug.keystore")
+    val hasDebugKeystore = debugKeystoreFile.exists()
+
+    if (hasDebugKeystore || hasReleaseSigning) {
         signingConfigs {
-            create("release") {
-                storeFile = file(keystorePath)
-                storePassword = keystorePassword
-                keyAlias = keyAliasName
-                keyPassword = keyPasswordValue
+            if (hasDebugKeystore) {
+                create("debugConfig") {
+                    storeFile = debugKeystoreFile
+                    storePassword = "android"
+                    keyAlias = "androiddebugkey"
+                    keyPassword = "android"
+                }
+            }
+            if (hasReleaseSigning) {
+                create("release") {
+                    storeFile = file(keystorePath)
+                    storePassword = keystorePassword
+                    keyAlias = keyAliasName
+                    keyPassword = keyPasswordValue
+                }
             }
         }
     }
@@ -66,6 +79,9 @@ android {
     buildTypes {
         debug {
             isPseudoLocalesEnabled = true
+            if (hasDebugKeystore) {
+                signingConfig = signingConfigs.getByName("debugConfig")
+            }
         }
         release {
             isMinifyEnabled = true

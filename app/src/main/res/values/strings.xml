@@ -58,6 +58,29 @@
     <string name="cd_video_picker_tile">%1$s, %2$s</string>
     <!-- Accessibility description for a video picker tile with duration: %1$s = filename, %2$s = folder, %3$s = duration -->
     <string name="cd_video_picker_tile_with_duration">%1$s, %2$s, %3$s</string>
+    <!-- Search field placeholder in the video gallery sheet -->
+    <string name="video_picker_search_placeholder">Search videos</string>
+    <!-- Accessibility description to clear the video gallery search query -->
+    <string name="cd_clear_search">Clear search</string>
+    <!-- Accessibility description for the video gallery sort button -->
+    <string name="cd_sort_videos">Sort videos</string>
+    <!-- Video gallery sort options -->
+    <string name="video_picker_sort_newest">Newest</string>
+    <string name="video_picker_sort_longest">Longest</string>
+    <string name="video_picker_sort_largest">Largest</string>
+    <string name="video_picker_sort_name">Name</string>
+    <!-- Empty state title when search matches no videos -->
+    <string name="video_picker_no_matches_title">No matching videos</string>
+    <!-- Empty state body when search matches no videos: %1$s = search query -->
+    <string name="video_picker_no_matches_body">No videos match “%1$s”. Try another keyword or clear the search.</string>
+    <!-- Action button to clear active gallery search -->
+    <string name="action_clear_search">Clear search</string>
+    <!-- Compact resolution badge label for 4K video tiles, never translated -->
+    <string name="video_picker_resolution_4k" translatable="false">4K</string>
+    <!-- Compact vertical resolution label for video tiles: %1$s = pixel height -->
+    <string name="video_picker_resolution_p">%1$sp</string>
+    <!-- Secondary metadata line on video gallery tiles: %1$s = primary detail, %2$s = secondary detail -->
+    <string name="video_picker_tile_meta">%1$s · %2$s</string>
 
     <!-- Common navigation & actions -->
     <!-- Content description for navigating back -->

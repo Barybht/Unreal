@@ -3,7 +3,8 @@
 package io.github.barybht.unreel.ui.picker
 
 import android.graphics.Bitmap
-import androidx.compose.foundation.BorderStroke
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -19,10 +20,12 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -31,41 +34,59 @@ import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.input.TextFieldLineLimits
+import androidx.compose.foundation.text.input.rememberTextFieldState
+import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.FilterChip
-import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -77,14 +98,16 @@ import io.github.barybht.unreel.storage.VideoLibraryAccess
 import io.github.barybht.unreel.ui.components.BlockSheetNestedScrollConnection
 import io.github.barybht.unreel.ui.components.SheetDragHandlePill
 import io.github.barybht.unreel.ui.components.UnreelLoadingIndicator
+import io.github.barybht.unreel.ui.theme.LocalReducedMotion
 import io.github.barybht.unreel.ui.theme.MediaOverlayTokens
 import io.github.barybht.unreel.ui.theme.Spacing
 import io.github.barybht.unreel.ui.theme.UnreelPreviews
 import io.github.barybht.unreel.ui.theme.UnreelTheme
+import io.github.barybht.unreel.ui.theme.formatShortFileSizeCompat
 
 /**
- * In-app MediaStore video gallery sheet showing all indexed video folders with a
- * direct system file-picker fallback.
+ * In-app MediaStore video gallery sheet showing indexed video folders with search, sorting,
+ * and a direct system file-picker fallback.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -93,6 +116,8 @@ fun VideoPickerSheet(
     permanentlyDenied: Boolean,
     loadThumbnail: suspend (Long, String) -> Bitmap?,
     onSelectFolder: (String?) -> Unit,
+    onSearchQueryChanged: (String) -> Unit,
+    onSelectSortOrder: (VideoSortOrder) -> Unit,
     onSelectVideo: (String) -> Unit,
     onBrowseFiles: () -> Unit,
     onRequestPermission: () -> Unit,
@@ -119,6 +144,8 @@ fun VideoPickerSheet(
             permanentlyDenied = permanentlyDenied,
             loadThumbnail = loadThumbnail,
             onSelectFolder = onSelectFolder,
+            onSearchQueryChanged = onSearchQueryChanged,
+            onSelectSortOrder = onSelectSortOrder,
             onSelectVideo = onSelectVideo,
             onBrowseFiles = onBrowseFiles,
             onRequestPermission = onRequestPermission,
@@ -135,6 +162,8 @@ internal fun VideoPickerSheetContent(
     permanentlyDenied: Boolean,
     loadThumbnail: suspend (Long, String) -> Bitmap?,
     onSelectFolder: (String?) -> Unit,
+    onSearchQueryChanged: (String) -> Unit,
+    onSelectSortOrder: (VideoSortOrder) -> Unit,
     onSelectVideo: (String) -> Unit,
     onBrowseFiles: () -> Unit,
     onRequestPermission: () -> Unit,
@@ -143,8 +172,8 @@ internal fun VideoPickerSheetContent(
     modifier: Modifier = Modifier,
 ) {
     val visibleVideos = state.visibleVideos
-    val hasGridBody = state.isLoading ||
-        (state.access != VideoLibraryAccess.DENIED && state.videos.isNotEmpty())
+    val hasIndexedVideos = !state.isLoading && state.access != VideoLibraryAccess.DENIED && state.videos.isNotEmpty()
+    val hasGridBody = state.isLoading || (state.access != VideoLibraryAccess.DENIED && state.videos.isNotEmpty())
     val containerModifier = if (hasGridBody) {
         modifier
             .fillMaxWidth()
@@ -157,11 +186,10 @@ internal fun VideoPickerSheetContent(
         SheetDragHandlePill()
         VideoPickerHeader(
             videoCount = visibleVideos.size,
-            showCount = !state.isLoading && state.access != VideoLibraryAccess.DENIED && state.videos.isNotEmpty(),
+            showCount = hasIndexedVideos,
             onBrowseFiles = onBrowseFiles,
             onClose = onClose,
         )
-        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
         if (state.access == VideoLibraryAccess.PARTIAL && !state.isLoading) {
             PartialAccessBanner(
@@ -169,12 +197,21 @@ internal fun VideoPickerSheetContent(
                 modifier = Modifier.padding(
                     start = Spacing.md,
                     end = Spacing.md,
-                    top = Spacing.sm,
+                    bottom = Spacing.xs,
                 ),
             )
         }
 
-        if (state.access != VideoLibraryAccess.DENIED && state.folders.size > 1 && !state.isLoading) {
+        if (hasIndexedVideos) {
+            GalleryControlsBar(
+                searchQuery = state.searchQuery,
+                sortOrder = state.sortOrder,
+                onSearchQueryChanged = onSearchQueryChanged,
+                onSelectSortOrder = onSelectSortOrder,
+            )
+        }
+
+        if (hasIndexedVideos && state.folders.size > 1) {
             FolderFilterBar(
                 totalCount = state.videos.size,
                 folders = state.folders,
@@ -215,7 +252,7 @@ internal fun VideoPickerSheetContent(
                     )
                 }
 
-                visibleVideos.isEmpty() -> {
+                state.videos.isEmpty() -> {
                     VideoPickerInfoCard(
                         iconRes = R.drawable.ic_movie_extract,
                         title = stringResource(R.string.video_picker_empty_title),
@@ -225,10 +262,25 @@ internal fun VideoPickerSheetContent(
                     )
                 }
 
+                visibleVideos.isEmpty() -> {
+                    VideoPickerInfoCard(
+                        iconRes = R.drawable.ic_search,
+                        title = stringResource(R.string.video_picker_no_matches_title),
+                        body = stringResource(
+                            R.string.video_picker_no_matches_body,
+                            state.searchQuery.trim(),
+                        ),
+                        primaryLabel = stringResource(R.string.action_clear_search),
+                        onPrimaryClick = { onSearchQueryChanged("") },
+                    )
+                }
+
                 else -> {
                     VideoPickerGrid(
                         videos = visibleVideos,
                         selectedBucketId = state.selectedBucketId,
+                        sortOrder = state.sortOrder,
+                        searchQuery = state.searchQuery,
                         loadThumbnail = loadThumbnail,
                         onSelectVideo = onSelectVideo,
                     )
@@ -242,6 +294,10 @@ internal fun VideoPickerSheetContent(
 @Composable
 private fun VideoPickerHeader(videoCount: Int, showCount: Boolean, onBrowseFiles: () -> Unit, onClose: () -> Unit) {
     val iconButtonColors = IconButtonDefaults.filledTonalIconButtonColors(
+        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+        contentColor = MaterialTheme.colorScheme.onSurface,
+    )
+    val tonalButtonColors = ButtonDefaults.filledTonalButtonColors(
         containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
         contentColor = MaterialTheme.colorScheme.onSurface,
     )
@@ -276,6 +332,7 @@ private fun VideoPickerHeader(videoCount: Int, showCount: Boolean, onBrowseFiles
 
         FilledTonalButton(
             onClick = onBrowseFiles,
+            colors = tonalButtonColors,
             contentPadding = PaddingValues(horizontal = Spacing.sm, vertical = Spacing.xs),
         ) {
             Icon(
@@ -305,6 +362,160 @@ private fun VideoPickerHeader(videoCount: Int, showCount: Boolean, onBrowseFiles
 }
 
 @Composable
+private fun GalleryControlsBar(
+    searchQuery: String,
+    sortOrder: VideoSortOrder,
+    onSearchQueryChanged: (String) -> Unit,
+    onSelectSortOrder: (VideoSortOrder) -> Unit,
+) {
+    val keyboardController = LocalSoftwareKeyboardController.current
+    var sortMenuExpanded by remember { mutableStateOf(false) }
+    val textFieldState = rememberTextFieldState(initialText = searchQuery)
+    val latestSearchQuery by rememberUpdatedState(searchQuery)
+    val latestOnSearchQueryChanged by rememberUpdatedState(onSearchQueryChanged)
+
+    LaunchedEffect(searchQuery) {
+        if (textFieldState.text.toString() != searchQuery) {
+            textFieldState.setTextAndPlaceCursorAtEnd(searchQuery)
+        }
+    }
+
+    LaunchedEffect(textFieldState) {
+        snapshotFlow { textFieldState.text.toString() }
+            .collect { typed ->
+                if (typed != latestSearchQuery) {
+                    latestOnSearchQueryChanged(typed)
+                }
+            }
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = Spacing.md, vertical = Spacing.xxs),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(Spacing.xs),
+    ) {
+        Surface(
+            shape = CircleShape,
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            contentColor = MaterialTheme.colorScheme.onSurface,
+            modifier = Modifier
+                .weight(1f)
+                .heightIn(min = Spacing.minTouchTarget),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = Spacing.md, end = Spacing.xxs),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(Spacing.xs),
+            ) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_search),
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(BROWSE_ICON_SIZE),
+                )
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(vertical = Spacing.sm),
+                    contentAlignment = Alignment.CenterStart,
+                ) {
+                    if (textFieldState.text.isEmpty()) {
+                        Text(
+                            text = stringResource(R.string.video_picker_search_placeholder),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    BasicTextField(
+                        state = textFieldState,
+                        lineLimits = TextFieldLineLimits.SingleLine,
+                        textStyle = MaterialTheme.typography.bodyMedium.copy(
+                            color = MaterialTheme.colorScheme.onSurface,
+                        ),
+                        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                        onKeyboardAction = { keyboardController?.hide() },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                if (searchQuery.isNotEmpty()) {
+                    IconButton(onClick = { onSearchQueryChanged("") }) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_close),
+                            contentDescription = stringResource(R.string.cd_clear_search),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(BROWSE_ICON_SIZE),
+                        )
+                    }
+                }
+            }
+        }
+
+        Box {
+            val sortDescription = stringResource(R.string.cd_sort_videos)
+            FilledTonalButton(
+                onClick = { sortMenuExpanded = true },
+                colors = ButtonDefaults.filledTonalButtonColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    contentColor = MaterialTheme.colorScheme.onSurface,
+                ),
+                contentPadding = PaddingValues(horizontal = Spacing.sm, vertical = Spacing.xs),
+                modifier = Modifier
+                    .heightIn(min = Spacing.minTouchTarget)
+                    .semantics { contentDescription = sortDescription },
+            ) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_sort),
+                    contentDescription = null,
+                    modifier = Modifier.size(BROWSE_ICON_SIZE),
+                )
+                Spacer(modifier = Modifier.width(Spacing.xxs))
+                Text(
+                    text = stringResource(sortLabelRes(sortOrder)),
+                    style = MaterialTheme.typography.labelLarge,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+
+            DropdownMenu(
+                expanded = sortMenuExpanded,
+                onDismissRequest = { sortMenuExpanded = false },
+                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+            ) {
+                VideoSortOrder.entries.forEach { option ->
+                    DropdownMenuItem(
+                        text = { Text(text = stringResource(sortLabelRes(option))) },
+                        trailingIcon = if (option == sortOrder) {
+                            {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_check),
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(BROWSE_ICON_SIZE),
+                                )
+                            }
+                        } else {
+                            null
+                        },
+                        onClick = {
+                            sortMenuExpanded = false
+                            onSelectSortOrder(option)
+                        },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun PartialAccessBanner(onManageAccess: () -> Unit, modifier: Modifier = Modifier) {
     Surface(
         color = MaterialTheme.colorScheme.secondaryContainer,
@@ -324,7 +535,14 @@ private fun PartialAccessBanner(onManageAccess: () -> Unit, modifier: Modifier =
                 style = MaterialTheme.typography.bodySmall,
                 modifier = Modifier.weight(1f),
             )
-            TextButton(onClick = onManageAccess) {
+            FilledTonalButton(
+                onClick = onManageAccess,
+                colors = ButtonDefaults.filledTonalButtonColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceContainerLowest,
+                    contentColor = MaterialTheme.colorScheme.onSurface,
+                ),
+                contentPadding = PaddingValues(horizontal = Spacing.sm, vertical = Spacing.xxs),
+            ) {
                 Text(text = stringResource(R.string.video_picker_manage_access))
             }
         }
@@ -338,6 +556,14 @@ private fun FolderFilterBar(
     selectedBucketId: String?,
     onSelectFolder: (String?) -> Unit,
 ) {
+    val chipColors = FilterChipDefaults.filterChipColors(
+        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+        labelColor = MaterialTheme.colorScheme.onSurfaceVariant,
+        selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+        selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer,
+        selectedLeadingIconColor = MaterialTheme.colorScheme.onPrimaryContainer,
+    )
+
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -348,6 +574,9 @@ private fun FolderFilterBar(
         FilterChip(
             selected = selectedBucketId == null,
             onClick = { onSelectFolder(null) },
+            shape = CircleShape,
+            border = null,
+            colors = chipColors,
             label = {
                 Text(
                     text = stringResource(
@@ -363,6 +592,9 @@ private fun FolderFilterBar(
             FilterChip(
                 selected = selectedBucketId == folder.bucketId,
                 onClick = { onSelectFolder(folder.bucketId) },
+                shape = CircleShape,
+                border = null,
+                colors = chipColors,
                 label = {
                     Text(
                         text = stringResource(
@@ -382,11 +614,13 @@ private fun FolderFilterBar(
 private fun VideoPickerGrid(
     videos: List<DeviceVideoItem>,
     selectedBucketId: String?,
+    sortOrder: VideoSortOrder,
+    searchQuery: String,
     loadThumbnail: suspend (Long, String) -> Bitmap?,
     onSelectVideo: (String) -> Unit,
 ) {
     val gridState = rememberLazyGridState()
-    LaunchedEffect(selectedBucketId) {
+    LaunchedEffect(selectedBucketId, sortOrder, searchQuery) {
         gridState.scrollToItem(0)
     }
 
@@ -413,20 +647,43 @@ private fun VideoPickerGrid(
     }
 }
 
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun VideoPickerTile(
     item: DeviceVideoItem,
     loadThumbnail: suspend (Long, String) -> Bitmap?,
     onClick: () -> Unit,
 ) {
+    val context = LocalContext.current
+    val reducedMotion = LocalReducedMotion.current
     val bitmap by produceState<Bitmap?>(initialValue = null, key1 = item.id) {
         value = loadThumbnail(item.id, item.uriString)
     }
+    val loaded = bitmap?.takeIf { !it.isRecycled }
+    val thumbAlpha by animateFloatAsState(
+        targetValue = if (loaded != null) 1f else 0f,
+        animationSpec = if (reducedMotion) snap() else MaterialTheme.motionScheme.fastEffectsSpec(),
+        label = "GalleryThumbFadeIn",
+    )
+
     val displayName = item.displayName.ifBlank { stringResource(R.string.video_default_name) }
     val folderName = item.folderName.ifBlank { stringResource(R.string.video_picker_unknown_folder) }
     val durationText = item.durationMs
         .takeIf { it > 0L }
         ?.let { TimeFormatting.formatDurationMs(it) }
+    val sizeText = item.sizeBytes
+        .takeIf { it > 0L }
+        ?.let { context.formatShortFileSizeCompat(it) }
+    val resolutionBadge = resolutionLabel(item.width, item.height)
+    val metaText = when {
+        sizeText != null && resolutionBadge != null ->
+            stringResource(R.string.video_picker_tile_meta, sizeText, resolutionBadge)
+
+        sizeText != null -> sizeText
+
+        else -> resolutionBadge
+    }
+
     val cdTile = if (durationText != null) {
         stringResource(R.string.cd_video_picker_tile_with_duration, displayName, folderName, durationText)
     } else {
@@ -436,7 +693,6 @@ private fun VideoPickerTile(
     Surface(
         shape = MaterialTheme.shapes.large,
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
-        border = BorderStroke(TILE_BORDER_WIDTH, MaterialTheme.colorScheme.outlineVariant),
         modifier = Modifier
             .aspectRatio(1f)
             .semantics(mergeDescendants = true) {
@@ -445,13 +701,14 @@ private fun VideoPickerTile(
             .clickable(role = Role.Button, onClick = onClick),
     ) {
         Box(modifier = Modifier.fillMaxSize()) {
-            val loaded = bitmap
-            if (loaded != null && !loaded.isRecycled) {
+            if (loaded != null) {
                 Image(
                     bitmap = loaded.asImageBitmap(),
                     contentDescription = null,
                     contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxSize(),
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer { alpha = thumbAlpha },
                 )
             } else {
                 Icon(
@@ -481,7 +738,7 @@ private fun VideoPickerTile(
                 }
             }
 
-            Box(
+            Column(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .fillMaxWidth()
@@ -498,14 +755,45 @@ private fun VideoPickerTile(
             ) {
                 Text(
                     text = displayName,
-                    style = MaterialTheme.typography.labelSmall,
+                    style = MaterialTheme.typography.labelSmallEmphasized,
                     color = MediaOverlayTokens.ink,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
+                if (metaText != null) {
+                    Text(
+                        text = metaText,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MediaOverlayTokens.mutedInk,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
         }
     }
+}
+
+@Composable
+private fun resolutionLabel(width: Int, height: Int): String? {
+    val shortSide = minOf(width, height)
+    return when {
+        shortSide >= MIN_4K_SHORT_SIDE -> stringResource(R.string.video_picker_resolution_4k)
+
+        shortSide >= MIN_DISPLAY_SHORT_SIDE -> stringResource(
+            R.string.video_picker_resolution_p,
+            TimeFormatting.formatNumber(shortSide),
+        )
+
+        else -> null
+    }
+}
+
+private fun sortLabelRes(sortOrder: VideoSortOrder): Int = when (sortOrder) {
+    VideoSortOrder.NEWEST -> R.string.video_picker_sort_newest
+    VideoSortOrder.LONGEST -> R.string.video_picker_sort_longest
+    VideoSortOrder.LARGEST -> R.string.video_picker_sort_largest
+    VideoSortOrder.NAME -> R.string.video_picker_sort_name
 }
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
@@ -569,14 +857,18 @@ private fun VideoPickerInfoCard(
                 Spacer(modifier = Modifier.height(Spacing.xxs))
                 Button(
                     onClick = onPrimaryClick,
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = Spacing.minTouchTarget),
                 ) {
                     Text(text = primaryLabel)
                 }
                 if (secondaryLabel != null && onSecondaryClick != null) {
                     FilledTonalButton(
                         onClick = onSecondaryClick,
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = Spacing.minTouchTarget),
                     ) {
                         Text(text = secondaryLabel)
                     }
@@ -616,8 +908,8 @@ private fun VideoPickerSheetPreview() {
                             durationMs = 15_000L,
                             sizeBytes = 5_000_000L,
                             dateModifiedSec = 1_699_000_000L,
-                            width = 1280,
-                            height = 720,
+                            width = 3840,
+                            height = 2160,
                             bucketId = "dl",
                             folderName = "Download",
                         ),
@@ -630,6 +922,8 @@ private fun VideoPickerSheetPreview() {
                 permanentlyDenied = false,
                 loadThumbnail = { _, _ -> null },
                 onSelectFolder = {},
+                onSearchQueryChanged = {},
+                onSelectSortOrder = {},
                 onSelectVideo = {},
                 onBrowseFiles = {},
                 onRequestPermission = {},
@@ -641,9 +935,10 @@ private fun VideoPickerSheetPreview() {
 }
 
 private const val SHEET_GRID_HEIGHT_FRACTION = 0.86f
+private const val MIN_4K_SHORT_SIDE = 2160
+private const val MIN_DISPLAY_SHORT_SIDE = 480
 private val DURATION_PILL_VPAD = 2.dp
 private val DURATION_PILL_RADIUS = 6.dp
-private val TILE_BORDER_WIDTH = 1.dp
 private val BROWSE_ICON_SIZE = 18.dp
 private val HEADER_ICON_SIZE = 20.dp
 private val PLACEHOLDER_ICON_SIZE = 28.dp

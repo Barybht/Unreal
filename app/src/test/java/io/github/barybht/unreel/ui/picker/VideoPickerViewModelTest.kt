@@ -98,6 +98,67 @@ class VideoPickerViewModelTest {
         assertEquals(listOf(cameraVideo), vm.state.value.visibleVideos)
     }
 
+    @Test
+    fun searchFiltersByDisplayNameAndFolderAndResetsOnClose() = runTest {
+        val repo = FakeVideoLibraryRepository(
+            VideoLibrarySnapshotBuilder.build(
+                access = VideoLibraryAccess.FULL,
+                videos = listOf(cameraVideo, downloadVideo),
+            ),
+        )
+        val vm = createViewModel(repo)
+
+        vm.open()
+        advanceUntilIdle()
+
+        vm.setSearchQuery("  DOWNLOAD ")
+        assertEquals(listOf(downloadVideo), vm.state.value.visibleVideos)
+
+        vm.setSearchQuery("cam")
+        assertEquals(listOf(cameraVideo), vm.state.value.visibleVideos)
+
+        vm.close()
+        assertFalse(vm.state.value.isOpen)
+        assertEquals("", vm.state.value.searchQuery)
+    }
+
+    @Test
+    fun selectSortOrderSortsVisibleVideosByNewestLongestLargestAndName() = runTest {
+        val alphaClip = DeviceVideoItem(
+            id = 3L,
+            uriString = "content://media/external/video/media/3",
+            displayName = "alpha.mp4",
+            durationMs = 2_000L,
+            sizeBytes = 9_000L,
+            dateModifiedSec = 50L,
+            width = 1920,
+            height = 1080,
+            bucketId = "camera",
+            folderName = "Camera",
+        )
+        val repo = FakeVideoLibraryRepository(
+            VideoLibrarySnapshotBuilder.build(
+                access = VideoLibraryAccess.FULL,
+                videos = listOf(downloadVideo, cameraVideo, alphaClip),
+            ),
+        )
+        val vm = createViewModel(repo)
+
+        vm.open()
+        advanceUntilIdle()
+
+        assertEquals(listOf(cameraVideo, downloadVideo, alphaClip), vm.state.value.visibleVideos)
+
+        vm.selectSortOrder(VideoSortOrder.LONGEST)
+        assertEquals(listOf(downloadVideo, cameraVideo, alphaClip), vm.state.value.visibleVideos)
+
+        vm.selectSortOrder(VideoSortOrder.LARGEST)
+        assertEquals(listOf(alphaClip, downloadVideo, cameraVideo), vm.state.value.visibleVideos)
+
+        vm.selectSortOrder(VideoSortOrder.NAME)
+        assertEquals(listOf(alphaClip, cameraVideo, downloadVideo), vm.state.value.visibleVideos)
+    }
+
     private fun TestScope.createViewModel(repository: VideoLibraryRepository): VideoPickerViewModel {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val dispatchers = object : DispatcherProvider {

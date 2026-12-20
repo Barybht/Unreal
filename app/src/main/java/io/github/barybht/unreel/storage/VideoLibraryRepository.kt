@@ -158,6 +158,7 @@ class MediaStoreVideoLibraryRepository(
             MediaStore.Video.Media.DURATION,
             MediaStore.Video.Media.SIZE,
             MediaStore.Video.Media.DATE_MODIFIED,
+            MediaStore.Video.Media.DATE_ADDED,
             MediaStore.Video.Media.WIDTH,
             MediaStore.Video.Media.HEIGHT,
             MediaStore.Video.Media.BUCKET_ID,
@@ -235,7 +236,9 @@ class MediaStoreVideoLibraryRepository(
         val displayName = cols.displayName.takeIf { it >= 0 }?.let { cursor.getString(it) }?.trim().orEmpty()
         val durationMs = cols.duration.takeIf { it >= 0 }?.let { cursor.getLong(it) }?.coerceAtLeast(0L) ?: 0L
         val sizeBytes = cols.size.takeIf { it >= 0 }?.let { cursor.getLong(it) }?.coerceAtLeast(0L) ?: 0L
-        val dateModified = cols.dateModified.takeIf { it >= 0 }?.let { cursor.getLong(it) }?.coerceAtLeast(0L) ?: 0L
+        val rawModified = cols.dateModified.takeIf { it >= 0 }?.let { cursor.getLong(it) }?.coerceAtLeast(0L) ?: 0L
+        val rawAdded = cols.dateAdded.takeIf { it >= 0 }?.let { cursor.getLong(it) }?.coerceAtLeast(0L) ?: 0L
+        val dateModified = if (rawModified > 0L) rawModified else rawAdded
         val width = cols.width.takeIf { it >= 0 }?.let { cursor.getInt(it) }?.coerceAtLeast(0) ?: 0
         val height = cols.height.takeIf { it >= 0 }?.let { cursor.getInt(it) }?.coerceAtLeast(0) ?: 0
         val rawBucketName = cols.bucketName.takeIf { it >= 0 }?.let { cursor.getString(it) }
@@ -342,6 +345,7 @@ class MediaStoreVideoLibraryRepository(
         val duration = cursor.getColumnIndex(MediaStore.Video.Media.DURATION)
         val size = cursor.getColumnIndex(MediaStore.Video.Media.SIZE)
         val dateModified = cursor.getColumnIndex(MediaStore.Video.Media.DATE_MODIFIED)
+        val dateAdded = cursor.getColumnIndex(MediaStore.Video.Media.DATE_ADDED)
         val width = cursor.getColumnIndex(MediaStore.Video.Media.WIDTH)
         val height = cursor.getColumnIndex(MediaStore.Video.Media.HEIGHT)
         val bucketId = cursor.getColumnIndex(MediaStore.Video.Media.BUCKET_ID)

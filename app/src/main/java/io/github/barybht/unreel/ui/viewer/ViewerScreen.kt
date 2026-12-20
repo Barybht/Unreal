@@ -11,10 +11,8 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.rememberTransformableState
 import androidx.compose.foundation.gestures.transformable
@@ -71,6 +69,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
@@ -463,10 +462,9 @@ private fun ViewerTopBar(
                     } else {
                         Box(
                             modifier = Modifier
-                                .size(SELECT_RING_SIZE)
-                                .border(
-                                    width = SELECT_RING_STROKE,
-                                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = SELECT_RING_ALPHA),
+                                .size(SELECT_DOT_SIZE)
+                                .background(
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = SELECT_DOT_ALPHA),
                                     shape = CircleShape,
                                 ),
                         )
@@ -493,7 +491,6 @@ private fun ZoomResetPill(zoomScale: Float, onReset: () -> Unit, modifier: Modif
         shape = CircleShape,
         color = MediaOverlayTokens.pillScrim,
         contentColor = MediaOverlayTokens.ink,
-        border = BorderStroke(ZOOM_PILL_BORDER_WIDTH, MediaOverlayTokens.pillBorder),
         modifier = modifier.heightIn(min = SELECT_PILL_HEIGHT),
     ) {
         Box(
@@ -679,11 +676,10 @@ private fun FilmstripThumb(
     Surface(
         onClick = onClick,
         shape = FILMSTRIP_THUMB_SHAPE,
-        color = MaterialTheme.colorScheme.surfaceContainerHighest,
-        border = if (isActive) {
-            BorderStroke(FILMSTRIP_ACTIVE_BORDER, MaterialTheme.colorScheme.primary)
+        color = if (isActive) {
+            MaterialTheme.colorScheme.primary
         } else {
-            BorderStroke(FILMSTRIP_INACTIVE_BORDER, MaterialTheme.colorScheme.outlineVariant)
+            MaterialTheme.colorScheme.surfaceContainerHighest
         },
         modifier = Modifier
             .height(FILMSTRIP_THUMB_HEIGHT)
@@ -702,7 +698,12 @@ private fun FilmstripThumb(
                 selected = isActive
             },
     ) {
-        Box(modifier = Modifier.fillMaxSize()) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(if (isActive) FILMSTRIP_ACTIVE_FRAME else 0.dp)
+                .clip(if (isActive) FILMSTRIP_INNER_SHAPE else FILMSTRIP_THUMB_SHAPE),
+        ) {
             val loaded = thumbBitmap
             if (loaded != null && !loaded.isRecycled) {
                 Image(
@@ -717,13 +718,10 @@ private fun FilmstripThumb(
                     modifier = Modifier
                         .align(Alignment.TopEnd)
                         .padding(FILMSTRIP_DOT_INSET)
+                        .background(MediaOverlayTokens.dotHalo, CircleShape)
+                        .padding(FILMSTRIP_DOT_HALO)
                         .size(FILMSTRIP_DOT_SIZE)
-                        .background(MaterialTheme.colorScheme.primary, CircleShape)
-                        .border(
-                            width = FILMSTRIP_DOT_HALO,
-                            color = MediaOverlayTokens.dotHalo,
-                            shape = CircleShape,
-                        ),
+                        .background(MaterialTheme.colorScheme.primary, CircleShape),
                 )
             }
         }
@@ -736,24 +734,22 @@ private const val DOUBLE_TAP_ZOOM = 2.5f
 private const val MAX_ZOOM = 5f
 private const val ZOOM_RESET_THRESHOLD = 1.05f
 private const val TOP_BAR_ALPHA = 0.90f
-private const val SELECT_RING_ALPHA = 0.70f
+private const val SELECT_DOT_ALPHA = 0.65f
 private const val SAVE_BUTTON_WEIGHT = 1.45f
 private const val FILMSTRIP_CONTENT_TYPE = "viewer_filmstrip_thumb"
 private const val FILMSTRIP_INACTIVE_ALPHA = 0.68f
 private val FILMSTRIP_THUMB_SHAPE = RoundedCornerShape(8.dp)
+private val FILMSTRIP_INNER_SHAPE = RoundedCornerShape(6.dp)
 private val SELECT_PILL_HEIGHT = 36.dp
 private val SELECT_ICON_SIZE = 15.dp
-private val SELECT_RING_SIZE = 14.dp
-private val SELECT_RING_STROKE = 1.5.dp
+private val SELECT_DOT_SIZE = 8.dp
 private val SELECT_ICON_GAP = 6.dp
-private val ZOOM_PILL_BORDER_WIDTH = 1.dp
 private val FILMSTRIP_ROW_HEIGHT = 52.dp
 private val FILMSTRIP_THUMB_HEIGHT = 48.dp
 private val FILMSTRIP_ACTIVE_WIDTH = 44.dp
 private val FILMSTRIP_INACTIVE_WIDTH = 38.dp
 private val FILMSTRIP_ITEM_GAP = 6.dp
-private val FILMSTRIP_ACTIVE_BORDER = 2.dp
-private val FILMSTRIP_INACTIVE_BORDER = 1.dp
+private val FILMSTRIP_ACTIVE_FRAME = 2.dp
 private val FILMSTRIP_DOT_SIZE = 8.dp
 private val FILMSTRIP_DOT_INSET = 4.dp
 private val FILMSTRIP_DOT_HALO = 1.dp

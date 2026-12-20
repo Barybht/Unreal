@@ -11,3 +11,12 @@
 *.jks
 *.keystore
 keystore.properties
+
+# Google AI Studio
+/.aistudio/
+/.build-outputs/
+/.kotlin/
+/debug.keystore.base64
+/metadata.json
+/.env
+

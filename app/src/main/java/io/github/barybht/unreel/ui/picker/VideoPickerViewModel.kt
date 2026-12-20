@@ -18,6 +18,13 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
+enum class VideoSortOrder {
+    NEWEST,
+    LONGEST,
+    LARGEST,
+    NAME,
+}
+
 data class VideoPickerState(
     val isOpen: Boolean = false,
     val isLoading: Boolean = false,
@@ -25,13 +32,38 @@ data class VideoPickerState(
     val videos: List<DeviceVideoItem> = emptyList(),
     val folders: List<VideoFolder> = emptyList(),
     val selectedBucketId: String? = null,
+    val searchQuery: String = "",
+    val sortOrder: VideoSortOrder = VideoSortOrder.NEWEST,
 ) {
     val visibleVideos: List<DeviceVideoItem>
-        get() = if (selectedBucketId == null) {
-            videos
-        } else {
-            videos.filter { it.bucketId == selectedBucketId }
+        get() {
+            val normalizedQuery = searchQuery.trim()
+            val filtered = videos.filter { item ->
+                val matchesFolder = selectedBucketId == null || item.bucketId == selectedBucketId
+                val matchesQuery = normalizedQuery.isEmpty() ||
+                    item.displayName.contains(normalizedQuery, ignoreCase = true) ||
+                    item.folderName.contains(normalizedQuery, ignoreCase = true)
+                matchesFolder && matchesQuery
+            }
+            return filtered.sortedWith(comparatorFor(sortOrder))
         }
+}
+
+private fun comparatorFor(sortOrder: VideoSortOrder): Comparator<DeviceVideoItem> = when (sortOrder) {
+    VideoSortOrder.NEWEST -> compareByDescending<DeviceVideoItem> { it.dateModifiedSec }
+        .thenByDescending { it.id }
+
+    VideoSortOrder.LONGEST -> compareByDescending<DeviceVideoItem> { it.durationMs }
+        .thenByDescending { it.dateModifiedSec }
+        .thenByDescending { it.id }
+
+    VideoSortOrder.LARGEST -> compareByDescending<DeviceVideoItem> { it.sizeBytes }
+        .thenByDescending { it.dateModifiedSec }
+        .thenByDescending { it.id }
+
+    VideoSortOrder.NAME -> compareBy<DeviceVideoItem> { it.displayName.lowercase() }
+        .thenByDescending { it.dateModifiedSec }
+        .thenByDescending { it.id }
 }
 
 /**
@@ -64,13 +96,25 @@ class VideoPickerViewModel(
         loadJob?.cancel()
         loadJob = null
         mutableState.update { current ->
-            current.copy(isOpen = false, isLoading = false)
+            current.copy(isOpen = false, isLoading = false, searchQuery = "")
         }
     }
 
     fun selectFolder(bucketId: String?) {
         mutableState.update { current ->
             current.copy(selectedBucketId = bucketId)
+        }
+    }
+
+    fun setSearchQuery(query: String) {
+        mutableState.update { current ->
+            current.copy(searchQuery = query)
+        }
+    }
+
+    fun selectSortOrder(sortOrder: VideoSortOrder) {
+        mutableState.update { current ->
+            current.copy(sortOrder = sortOrder)
         }
     }
 
